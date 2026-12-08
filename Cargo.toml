@@ -4,15 +4,8 @@ version = "0.9.3"
 edition = "2021"
 
 [dependencies]
-axum = { version = "0.8", default-features = false, features = [
-  "http1",
-  "json",
-  "query",
-  "tokio",
-  "ws",
-] }
-tokio = { version = "1.52", features = ["rt", "macros", "sync", "time", "signal"] }
-tower-http = { version = "0.7", features = ["trace"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
+tokio = { version = "1.52", features = ["rt", "macros", "sync", "time", "signal", "net", "io-util"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "1.1"
@@ -21,19 +14,13 @@ base64 = "0.23"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 futures-util = "0.3"
-
-clap = { version = "4.6", features = ["derive", "env"] }
+clap = { version = "4.6", features = ["derive"] }
 rust-embed = { version = "8.11", features = ["mime-guess"] }
-reqwest = { version = "0.13.3", default-features = false, features = [
-  "rustls-no-provider",
-  "json",
-  "stream",
-] }
+reqwest = { version = "0.13.3", default-features = false, features = ["rustls-no-provider", "json"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 sha2 = "0.11"
-hex = "0.4"
+hex = { version = "0.4", features = ["serde"] }
 nix = { version = "0.32", features = ["fs", "user"] }
-semver = "1.0"
 mdns-sd = { version = "0.22", default-features = false, features = ["async"] }
 ed25519-dalek = "3.0"
 rand = { version = "0.10", default-features = false, features = ["std", "sys_rng"] }
@@ -42,16 +29,15 @@ chacha20poly1305 = "0.11"
 hkdf = "0.13"
 httparse = "1.10"
 form_urlencoded = "1.2"
-http = "1.4"
 num-bigint = "0.5"
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-gpiocdev = { version = "0.8", features = ["uapi_v2", "async_tokio"] }
 spidev = { version = "0.7" }
 
 [dev-dependencies]
 tempfile = "3.27"
+tokio = { version = "1.52", features = ["test-util"] }
 
 [build-dependencies]
 anyhow = "1.0"
@@ -60,10 +46,27 @@ vergen-gix = { version = "10.0", features = ["build"] }
 [lints.rust]
 unsafe_code = "forbid"
 
+# Guardrails aimed at the failure modes of generated code: no silenced lints
+# without a reason, no panics, no wildcard arms that swallow new enum variants.
 [lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
 unwrap_used = "deny"
-expect_used = "warn"
+expect_used = "deny"
 panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+print_stderr = "deny"
+wildcard_enum_match_arm = "deny"
+await_holding_lock = "deny"
+# Byte-level protocol code converts integer widths on purpose.
+cast_possible_truncation = "allow"
+missing_errors_doc = "allow"
+# SRP math reads best in the RFC's one-letter names; config keys are a file format.
+many_single_char_names = "allow"
+struct_field_names = "allow"
 
 [profile.release]
 strip = true

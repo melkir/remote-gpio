@@ -1,333 +1,162 @@
-//! TOML configuration loaded from `/etc/somfy/config.toml` (or `--config`).
+//! `/etc/somfy/config.toml`, plus the state directory and atomic file writes.
 
 use anyhow::{bail, Context, Result};
-use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
-use std::fmt;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use crate::core::Channel;
-use crate::gpio::{GpioOptions, MAX_BCM_GPIO};
+pub const DEFAULT_PATH: &str = "/etc/somfy/config.toml";
+pub const SYSTEM_STATE_DIR: &str = "/var/lib/somfy";
 
-/// Default system configuration path on the Pi.
-const SYSTEM_CONFIG_PATH: &str = "/etc/somfy/config.toml";
-
-/// Runtime-selectable blind driver implementation.
-#[derive(Copy, Clone, Debug, Deserialize, Serialize, PartialEq, Eq, ValueEnum)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum DriverKind {
+pub enum Driver {
+    /// Log frames instead of transmitting them.
     Fake,
-    Telis,
+    /// CC1101 radio clocked by pigpiod.
     Rts,
 }
 
-impl DriverKind {
-    pub(crate) fn default_for_target() -> Self {
-        if cfg!(all(
-            target_os = "linux",
-            any(target_arch = "arm", target_arch = "aarch64")
-        )) {
-            Self::Telis
-        } else {
-            Self::Fake
-        }
-    }
-
-    /// Whether `prog` / `prog --long` can be transmitted (RTS RF pairing).
-    pub(crate) fn supports_pairing(self) -> bool {
-        !matches!(self, Self::Telis)
-    }
+/// Unknown top-level keys are ignored so configs written by older releases
+/// (with `[gpio]` / `[telis]` tables) keep loading.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub driver: Driver,
+    pub homekit: bool,
+    pub rts: Rts,
+    pub positioning: Positioning,
 }
 
-impl fmt::Display for DriverKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Fake => write!(f, "fake"),
-            Self::Telis => write!(f, "telis"),
-            Self::Rts => write!(f, "rts"),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
-pub struct RtsOptions {
-    pub spi_device: String,
-    pub gpio: RtsGpioOptions,
-}
-
-impl Default for RtsOptions {
+impl Default for Config {
     fn default() -> Self {
+        let on_pi = cfg!(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")));
         Self {
-            spi_device: "/dev/spidev0.0".to_string(),
-            gpio: RtsGpioOptions::default(),
+            driver: if on_pi { Driver::Rts } else { Driver::Fake },
+            homekit: false,
+            rts: Rts::default(),
+            positioning: Positioning::default(),
         }
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct RtsGpioOptions {
+pub struct Rts {
+    pub spi_device: String,
+    pub gpio: RtsGpio,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RtsGpio {
+    /// BCM pin wired to the CC1101's GDO0 (async TX data in).
     pub gdo0: u8,
 }
 
-impl Default for RtsGpioOptions {
+impl Default for Rts {
+    fn default() -> Self {
+        Self { spi_device: "/dev/spidev0.0".into(), gpio: RtsGpio::default() }
+    }
+}
+
+impl Default for RtsGpio {
     fn default() -> Self {
         Self { gdo0: 18 }
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct TelisOptions {
-    pub gpio: TelisGpioOptions,
+pub struct Positioning {
+    pub l1: Timing,
+    pub l2: Timing,
+    pub l3: Timing,
+    pub l4: Timing,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
-pub struct TelisGpioOptions {
-    pub up: u8,
-    pub stop: u8,
-    pub down: u8,
-    pub select: u8,
-    pub led1: u8,
-    pub led2: u8,
-    pub led3: u8,
-    pub led4: u8,
-}
-
-impl Default for TelisGpioOptions {
-    fn default() -> Self {
-        Self {
-            up: 26,
-            stop: 19,
-            down: 13,
-            select: 6,
-            led1: 21,
-            led2: 20,
-            led3: 16,
-            led4: 12,
-        }
+impl Positioning {
+    pub fn blinds(&self) -> [Timing; 4] {
+        [self.l1, self.l2, self.l3, self.l4]
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+/// Measured full-travel times of one blind. `slack_ms` is the part of a full
+/// open that happens before the blind visibly moves off its closed stop.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct BlindTimingOptions {
+pub struct Timing {
     pub open_ms: u64,
     pub close_ms: u64,
     pub slack_ms: u64,
 }
 
-impl Default for BlindTimingOptions {
+impl Default for Timing {
     fn default() -> Self {
-        Self {
-            open_ms: 10_000,
-            close_ms: 10_000,
-            slack_ms: 0,
+        Self { open_ms: 10_000, close_ms: 10_000, slack_ms: 0 }
+    }
+}
+
+impl Timing {
+    /// How long to drive from `from` to `to` (both 0–100).
+    pub fn travel(self, from: u8, to: u8) -> Duration {
+        let opening = to > from;
+        let full = if opening { self.open_ms } else { self.close_ms };
+        let visible = full.saturating_sub(self.slack_ms);
+        let mut ms = (visible * u64::from(from.abs_diff(to))).div_ceil(100);
+        if opening && from == 0 {
+            ms += self.slack_ms;
         }
+        Duration::from_millis(ms.max(1))
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
-pub struct PositioningOptions {
-    pub l1: BlindTimingOptions,
-    pub l2: BlindTimingOptions,
-    pub l3: BlindTimingOptions,
-    pub l4: BlindTimingOptions,
-}
-
-impl PositioningOptions {
-    /// Config keys for the per-blind timing tables, in `L1`–`L4` order.
-    const TIMING_KEYS: [&'static str; 4] = [
-        "positioning.l1",
-        "positioning.l2",
-        "positioning.l3",
-        "positioning.l4",
-    ];
-
-    /// Per-blind timings in `L1`–`L4` order — the one ordering every other
-    /// accessor here derives from, and the same index space as
-    /// [`Channel::individual_index`].
-    pub(crate) fn individual_timings(&self) -> [&BlindTimingOptions; 4] {
-        [&self.l1, &self.l2, &self.l3, &self.l4]
-    }
-
-    /// Matches per variant rather than indexing: the arms make the `L1`-`L4`
-    /// ordering structurally impossible to get wrong, and this is config
-    /// parsing, so there is nothing to win by being clever.
-    pub(crate) fn timing_mut(&mut self, channel: Channel) -> Option<&mut BlindTimingOptions> {
-        match channel {
-            Channel::L1 => Some(&mut self.l1),
-            Channel::L2 => Some(&mut self.l2),
-            Channel::L3 => Some(&mut self.l3),
-            Channel::L4 => Some(&mut self.l4),
-            Channel::All => None,
+impl Config {
+    pub fn load(path: &Path) -> Result<Self> {
+        let config: Self = match fs::read_to_string(path) {
+            Ok(text) => toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        if config.rts.gpio.gdo0 > 53 {
+            bail!("rts.gpio.gdo0 must be a BCM GPIO in 0..=53");
         }
-    }
-
-    fn named_timings(&self) -> [(&'static str, &BlindTimingOptions); 4] {
-        let timings = self.individual_timings();
-        std::array::from_fn(|index| (Self::TIMING_KEYS[index], timings[index]))
-    }
-}
-
-/// Resolved driver settings passed to the driver router.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum DriverConfig {
-    Fake,
-    Telis {
-        gpio: GpioOptions,
-        telis: TelisOptions,
-    },
-    Rts {
-        rts: RtsOptions,
-    },
-}
-
-impl DriverConfig {
-    pub(crate) fn kind(&self) -> DriverKind {
-        match self {
-            Self::Fake => DriverKind::Fake,
-            Self::Telis { .. } => DriverKind::Telis,
-            Self::Rts { .. } => DriverKind::Rts,
+        for (i, t) in config.positioning.blinds().iter().enumerate() {
+            let key = format!("positioning.l{}", i + 1);
+            if t.open_ms == 0 || t.close_ms == 0 {
+                bail!("{key}: open_ms and close_ms must be greater than 0");
+            }
+            if t.slack_ms > t.open_ms.min(t.close_ms) {
+                bail!("{key}: slack_ms must not exceed open_ms or close_ms");
+            }
         }
+        Ok(config)
     }
 }
 
-#[cfg(test)]
-impl DriverConfig {
-    pub(crate) fn fake() -> Self {
-        Self::Fake
-    }
+/// Where `rts.json`, `hap.json` and `positions.json` live.
+pub fn state_dir() -> PathBuf {
+    std::env::var_os("STATE_DIRECTORY").or_else(|| std::env::var_os("SOMFY_STATE_DIR")).map_or_else(
+        || PathBuf::from(if cfg!(debug_assertions) { "./hap-state" } else { SYSTEM_STATE_DIR }),
+        PathBuf::from,
+    )
 }
 
-/// Top-level application configuration.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
-pub struct AppConfig {
-    pub driver: DriverKind,
-    pub homekit: bool,
-    pub positioning: PositioningOptions,
-    pub gpio: GpioOptions,
-    pub rts: RtsOptions,
-    pub telis: TelisOptions,
-}
-
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            driver: DriverKind::default_for_target(),
-            homekit: false,
-            positioning: PositioningOptions::default(),
-            gpio: GpioOptions::default(),
-            rts: RtsOptions::default(),
-            telis: TelisOptions::default(),
-        }
-    }
-}
-
-impl AppConfig {
-    /// Build the driver configuration snapshot used at startup.
-    pub(crate) fn driver_config(&self) -> DriverConfig {
-        match self.driver {
-            DriverKind::Fake => DriverConfig::Fake,
-            DriverKind::Telis => DriverConfig::Telis {
-                gpio: self.gpio.clone(),
-                telis: self.telis.clone(),
-            },
-            DriverKind::Rts => DriverConfig::Rts {
-                rts: self.rts.clone(),
-            },
-        }
-    }
-}
-
-/// Configuration file path plus parsed, validated settings.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ResolvedConfig {
-    pub path: PathBuf,
-    pub config: AppConfig,
-    pub file_present: bool,
-}
-
-fn default_path() -> PathBuf {
-    PathBuf::from(SYSTEM_CONFIG_PATH)
-}
-
-/// Load and validate configuration from `path`, or the system default.
-pub fn resolve(path: Option<PathBuf>) -> Result<ResolvedConfig> {
-    let path = path.unwrap_or_else(default_path);
-    let config = load_or_default(&path)?;
-    validate(&config)?;
-    Ok(ResolvedConfig {
-        file_present: path.exists(),
-        path,
-        config,
-    })
-}
-
-fn load_or_default(path: &Path) -> Result<AppConfig> {
-    if !path.exists() {
-        return Ok(AppConfig::default());
-    }
-    let text =
-        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
-}
-
-pub(crate) fn to_toml(config: &AppConfig) -> Result<String> {
-    toml::to_string_pretty(config).context("serializing resolved config")
-}
-
-pub(crate) fn validate(config: &AppConfig) -> Result<()> {
-    if config.rts.gpio.gdo0 > MAX_BCM_GPIO {
-        bail!("rts.gpio.gdo0 must be a BCM GPIO in 0..={MAX_BCM_GPIO}");
-    }
-    validate_gpio_pins(&[
-        ("telis.gpio.up", config.telis.gpio.up),
-        ("telis.gpio.stop", config.telis.gpio.stop),
-        ("telis.gpio.down", config.telis.gpio.down),
-        ("telis.gpio.select", config.telis.gpio.select),
-        ("telis.gpio.led1", config.telis.gpio.led1),
-        ("telis.gpio.led2", config.telis.gpio.led2),
-        ("telis.gpio.led3", config.telis.gpio.led3),
-        ("telis.gpio.led4", config.telis.gpio.led4),
-    ])?;
-    for (name, timing) in config.positioning.named_timings() {
-        if timing.open_ms == 0 {
-            bail!("{name}.open_ms must be greater than 0");
-        }
-        if timing.close_ms == 0 {
-            bail!("{name}.close_ms must be greater than 0");
-        }
-        if timing.slack_ms > timing.open_ms {
-            bail!("{name}.slack_ms must be <= {name}.open_ms");
-        }
-        if timing.slack_ms > timing.close_ms {
-            bail!("{name}.slack_ms must be <= {name}.close_ms");
-        }
-    }
-    Ok(())
-}
-
-fn validate_gpio_pins(pins: &[(&str, u8)]) -> Result<()> {
-    for (name, gpio) in pins {
-        if *gpio > MAX_BCM_GPIO {
-            bail!("{name} must be a BCM GPIO in 0..={MAX_BCM_GPIO}");
-        }
-    }
-
-    for (index, (name, gpio)) in pins.iter().enumerate() {
-        if let Some((duplicate_name, _)) = pins[index + 1..]
-            .iter()
-            .find(|(_, other_gpio)| other_gpio == gpio)
-        {
-            bail!("{name} and {duplicate_name} must not both use BCM GPIO {gpio}");
-        }
-    }
-
+/// Replace `path` with `bytes` via fsynced temp file + rename, so a crash
+/// leaves either the old or the new contents.
+pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let tmp = path.with_extension("tmp");
+    let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(mode).open(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))?;
+    // Persist the rename itself; some filesystems refuse to fsync a directory.
+    let _ = fs::File::open(dir).and_then(|d| d.sync_all());
     Ok(())
 }
 
@@ -335,204 +164,23 @@ fn validate_gpio_pins(pins: &[(&str, u8)]) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// `timing_mut`, `individual_timings` and `named_timings` all index the same
-    /// `L1`-`L4` ordering, so a mis-ordered accessor would silently edit or
-    /// report the wrong blind.
     #[test]
-    fn positioning_accessors_agree_on_channel_order() {
-        let mut options = PositioningOptions::default();
-        for (index, channel) in Channel::INDIVIDUALS.into_iter().enumerate() {
-            let timing = options.timing_mut(channel).unwrap();
-            timing.open_ms = 1_000 + index as u64;
-            timing.close_ms = 2_000 + index as u64;
-        }
-
-        assert_eq!(options.l1.open_ms, 1_000);
-        assert_eq!(options.l2.open_ms, 1_001);
-        assert_eq!(options.l3.open_ms, 1_002);
-        assert_eq!(options.l4.open_ms, 1_003);
-
-        let individual = options.individual_timings();
-        for (index, timing) in individual.into_iter().enumerate() {
-            assert_eq!(timing.open_ms, 1_000 + index as u64);
-        }
-
-        let named = options.named_timings();
-        assert_eq!(
-            named.map(|(name, _)| name),
-            [
-                "positioning.l1",
-                "positioning.l2",
-                "positioning.l3",
-                "positioning.l4"
-            ]
-        );
-        for (index, (_, timing)) in named.into_iter().enumerate() {
-            assert_eq!(timing.close_ms, 2_000 + index as u64);
-        }
+    fn travel_time_is_proportional_with_slack_from_closed() {
+        let t = Timing { open_ms: 12_000, close_ms: 10_000, slack_ms: 2_000 };
+        assert_eq!(t.travel(100, 50), Duration::from_secs(4));
+        assert_eq!(t.travel(50, 100), Duration::from_secs(5));
+        assert_eq!(t.travel(0, 50), Duration::from_secs(7));
+        assert_eq!(t.travel(0, 100), Duration::from_secs(12));
     }
 
     #[test]
-    fn timing_mut_has_no_entry_for_the_group_channel() {
-        assert!(PositioningOptions::default()
-            .timing_mut(Channel::All)
-            .is_none());
-    }
-
-    #[test]
-    fn missing_homekit_defaults_disabled() {
-        let config: AppConfig = toml::from_str("driver = \"fake\"\n").unwrap();
-        assert!(!config.homekit);
-    }
-
-    #[test]
-    fn parses_per_blind_positioning() {
-        let config: AppConfig = toml::from_str(
-            r#"
-driver = "fake"
-
-[positioning.l1]
-open_ms = 11000
-close_ms = 12000
-
-[positioning.l4]
-open_ms = 41000
-close_ms = 42000
-"#,
-        )
-        .unwrap();
-
-        assert_eq!(config.positioning.l1.open_ms, 11_000);
-        assert_eq!(config.positioning.l1.close_ms, 12_000);
-        assert_eq!(config.positioning.l2.open_ms, 10_000);
-        assert_eq!(config.positioning.l2.slack_ms, 0);
-        assert_eq!(config.positioning.l4.open_ms, 41_000);
-        assert_eq!(config.positioning.l4.close_ms, 42_000);
-    }
-
-    #[test]
-    fn parses_slack_ms() {
-        let config: AppConfig = toml::from_str(
-            r#"
-driver = "fake"
-
-[positioning.l1]
-open_ms = 11000
-close_ms = 12000
-slack_ms = 2700
-"#,
-        )
-        .unwrap();
-
-        assert_eq!(config.positioning.l1.slack_ms, 2_700);
-    }
-
-    #[test]
-    fn rejects_slack_exceeding_travel() {
-        let config: AppConfig = toml::from_str(
-            r#"
-driver = "fake"
-
-[positioning.l1]
-open_ms = 11000
-close_ms = 12000
-slack_ms = 13000
-"#,
-        )
-        .unwrap();
-
-        let err = validate(&config).unwrap_err();
-        assert!(err.to_string().contains("positioning.l1.slack_ms"));
-    }
-
-    #[test]
-    fn rejects_zero_positioning_timing() {
-        let config: AppConfig = toml::from_str(
-            r#"
-driver = "fake"
-
-[positioning.l2]
-open_ms = 0
-"#,
-        )
-        .unwrap();
-
-        let err = validate(&config).unwrap_err();
-        assert!(err.to_string().contains("positioning.l2.open_ms"));
-    }
-
-    #[test]
-    fn rejects_unknown_telis_fields() {
-        let err = toml::from_str::<AppConfig>(
-            r#"
-driver = "telis"
-
-[telis.gpio]
-up = 26
-unexpected = 4
-"#,
-        )
-        .unwrap_err();
-
-        assert!(err.to_string().contains("unknown field"));
-    }
-
-    #[test]
-    fn rejects_duplicate_telis_gpio_pins() {
-        let config: AppConfig = toml::from_str(
-            r#"
-driver = "telis"
-
-[telis.gpio]
-up = 26
-stop = 26
-"#,
-        )
-        .unwrap();
-
-        let err = validate(&config).unwrap_err();
-        assert!(err.to_string().contains("must not both use BCM GPIO 26"));
-    }
-
-    #[test]
-    fn resolve_accepts_minimal_fake_config() {
+    fn legacy_tables_are_ignored_and_bad_timings_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        std::fs::write(&path, "driver = \"fake\"\n").unwrap();
-
-        let resolved = resolve(Some(path)).unwrap();
-        assert_eq!(resolved.config.driver, DriverKind::Fake);
-    }
-
-    #[test]
-    fn resolve_rejects_unknown_driver() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        std::fs::write(&path, "driver = \"nope\"\n").unwrap();
-
-        let err = resolve(Some(path)).unwrap_err();
-        assert!(
-            err.to_string().contains("parsing"),
-            "expected TOML parse failure: {err}"
-        );
-    }
-
-    #[test]
-    fn parses_nested_rts_gpio_and_global_gpio_chip() {
-        let config: AppConfig = toml::from_str(
-            r#"
-driver = "rts"
-
-[gpio]
-chip = "/dev/gpiochip1"
-
-[rts.gpio]
-gdo0 = 24
-"#,
-        )
-        .unwrap();
-
-        assert_eq!(config.gpio.chip, "/dev/gpiochip1");
-        assert_eq!(config.rts.gpio.gdo0, 24);
+        fs::write(&path, "driver = \"rts\"\n[telis.gpio]\nup = 26\n[gpio]\nchip = \"x\"\n").unwrap();
+        assert_eq!(Config::load(&path).unwrap().driver, Driver::Rts);
+        fs::write(&path, "[positioning.l2]\nopen_ms = 1000\nslack_ms = 2000\n").unwrap();
+        assert!(Config::load(&path).is_err());
+        assert_eq!(Config::load(&dir.path().join("missing")).unwrap(), Config::default());
     }
 }

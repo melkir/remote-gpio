@@ -24,7 +24,7 @@ Usage: install.sh [--config PATH] [--user USER]
   --config PATH    config file path (forwarded to somfy)
   --user USER      service user (defaults to \$SUDO_USER)
 
-After install, switch driver with:  sudo somfy config set-driver <fake|telis|rts>
+After install, edit /etc/somfy/config.toml and re-run:  sudo somfy install
 EOF
 }
 
@@ -115,15 +115,15 @@ echo "Running somfy install..."
 
 cat <<EOF
 
-Switch driver (fake/telis/rts):
+Configure (driver, blind travel times, HomeKit) in /etc/somfy/config.toml,
+then apply it:
 
-  sudo somfy config set-driver rts
+  sudo somfy install
 
-HomeKit (off by default): add \`homekit = true\` to /etc/somfy/config.toml,
-restart, then show the pairing QR code and setup code:
+HomeKit (off by default): set \`homekit = true\`, apply, then show the
+pairing QR code and setup code:
 
-  sudo somfy restart
-  somfy homekit status
+  somfy homekit
 
 In the iOS Home app: Add Accessory → scan the QR code.
 EOF

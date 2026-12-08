@@ -1,74 +1,45 @@
-import { useSignal } from '@preact/signals';
-import { useEffect, useRef } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 
-export enum ReadyState {
-  CONNECTING = 0,
-  OPEN = 1,
-  CLOSED = 2,
-}
+import { type Channel, isChannel, recoverAccessSession } from '@/lib/api';
 
+export type Connection = 'connecting' | 'open' | 'closed';
+
+/** Treat the stream as down once it has been reconnecting this long. */
 const DOWN_AFTER_MS = 30_000;
 
-type Options = {
-  onSelection?: (selection: string) => void;
-  onError?: (event: Event) => void;
-  onClosed?: () => void;
-};
-
-export function useSelectionEvents(url: string, options: Options = {}) {
-  // `useSignal` creates the signal once; `useRef(signal(...))` re-evaluated
-  // `signal(...)` on every render and discarded the result.
-  const readyState = useSignal(ReadyState.CLOSED);
-  const optsRef = useRef(options);
-  optsRef.current = options;
+/** Live selection from `GET /events`; the server sends the current value on connect. */
+export function useSelectionEvents() {
+  const [selection, setSelection] = useState<Channel | null>(null);
+  const [connection, setConnection] = useState<Connection>('connecting');
 
   useEffect(() => {
-    const es = new EventSource(url);
-    let downTimer: ReturnType<typeof setTimeout> | null = null;
-    readyState.value = ReadyState.CONNECTING;
+    const events = new EventSource('/events');
+    let downTimer: ReturnType<typeof setTimeout> | undefined;
+    const down = () => {
+      setConnection('closed');
+      void recoverAccessSession();
+    };
 
-    const clearDown = () => {
-      if (downTimer === null) return;
+    events.addEventListener('open', () => {
       clearTimeout(downTimer);
-      downTimer = null;
-    };
-
-    es.onopen = () => {
-      clearDown();
-      readyState.value = ReadyState.OPEN;
-    };
-
-    es.addEventListener('selection', (event: MessageEvent<string>) => {
+      downTimer = undefined;
+      setConnection('open');
+    });
+    events.addEventListener('selection', (event: MessageEvent<string>) => {
       const channel = event.data.trim();
-      if (channel) {
-        optsRef.current.onSelection?.(channel);
-      }
+      if (isChannel(channel)) setSelection(channel);
+    });
+    events.addEventListener('error', () => {
+      if (events.readyState === EventSource.CLOSED) return down();
+      setConnection('connecting');
+      downTimer ??= setTimeout(down, DOWN_AFTER_MS);
     });
 
-    es.onerror = (event) => {
-      if (es.readyState === EventSource.CLOSED) {
-        clearDown();
-        readyState.value = ReadyState.CLOSED;
-        optsRef.current.onClosed?.();
-      } else {
-        readyState.value = ReadyState.CONNECTING;
-        if (downTimer === null) {
-          downTimer = setTimeout(() => {
-            downTimer = null;
-            readyState.value = ReadyState.CLOSED;
-            optsRef.current.onClosed?.();
-          }, DOWN_AFTER_MS);
-        }
-      }
-      optsRef.current.onError?.(event);
-    };
-
     return () => {
-      clearDown();
-      es.close();
-      readyState.value = ReadyState.CLOSED;
+      clearTimeout(downTimer);
+      events.close();
     };
-  }, [url]);
+  }, []);
 
-  return { readyState };
+  return { selection, connection };
 }

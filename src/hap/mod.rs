@@ -1,13 +1,334 @@
-//! Native HomeKit Accessory Protocol server. Replaces the Homebridge plugin.
+//! Native HomeKit bridge: one `WindowCovering` accessory per blind.
+//!
+//! The accessory database below is part of the pairing contract: changing an
+//! aid or iid makes paired iPhones see different accessories.
 
-pub mod crypto;
-pub mod mdns;
-pub mod pair_setup;
-pub mod pair_verify;
-pub mod qr;
-pub mod runtime;
-pub mod server;
-pub mod session;
-pub mod srp;
+mod pairing;
+mod server;
 pub mod state;
-pub mod tlv;
+
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use crate::blinds::{Blinds, Snapshot};
+
+pub use server::start;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Accessory {
+    Bridge,
+    Blind(usize),
+}
+
+/// Characteristics. Their iids are fixed per accessory (see [`Char::iid`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Char {
+    Identify,
+    Manufacturer,
+    Model,
+    Name,
+    Serial,
+    Firmware,
+    ProtocolVersion,
+    CurrentPosition,
+    TargetPosition,
+    PositionState,
+}
+
+/// A characteristic's value as HAP formats it.
+enum Val {
+    Text(String),
+    Uint8 { value: u8, max: u8 },
+}
+
+const INFO: [Char; 6] = [Char::Manufacturer, Char::Model, Char::Name, Char::Serial, Char::Firmware, Char::Identify];
+const COVERING: [Char; 3] = [Char::CurrentPosition, Char::TargetPosition, Char::PositionState];
+
+impl Accessory {
+    const EVERY: [Self; 5] = [Self::Bridge, Self::Blind(0), Self::Blind(1), Self::Blind(2), Self::Blind(3)];
+
+    fn aid(self) -> u64 {
+        match self {
+            Self::Bridge => 1,
+            Self::Blind(i) => i as u64 + 2,
+        }
+    }
+
+    /// The second service (iid 8): HAP protocol info, or the window covering.
+    fn service(self) -> (&'static str, &'static [Char]) {
+        match self {
+            Self::Bridge => ("A2", &[Char::ProtocolVersion]),
+            Self::Blind(_) => ("8C", &COVERING),
+        }
+    }
+
+    fn resolve(aid: u64, iid: u64) -> Option<(Self, Char)> {
+        let accessory = Self::EVERY.into_iter().find(|a| a.aid() == aid)?;
+        let chars = INFO.iter().chain(accessory.service().1);
+        chars.copied().find(|c| c.iid() == iid).map(|c| (accessory, c))
+    }
+}
+
+impl Char {
+    fn iid(self) -> u64 {
+        match self {
+            Self::Identify => 2,
+            Self::Manufacturer => 3,
+            Self::Model => 4,
+            Self::Name => 5,
+            Self::Serial => 6,
+            Self::Firmware => 7,
+            Self::ProtocolVersion | Self::CurrentPosition => 9,
+            Self::TargetPosition => 10,
+            Self::PositionState => 11,
+        }
+    }
+
+    fn hap_type(self) -> &'static str {
+        match self {
+            Self::Identify => "14",
+            Self::Manufacturer => "20",
+            Self::Model => "21",
+            Self::Name => "23",
+            Self::Serial => "30",
+            Self::Firmware => "52",
+            Self::ProtocolVersion => "37",
+            Self::CurrentPosition => "6D",
+            Self::TargetPosition => "7C",
+            Self::PositionState => "72",
+        }
+    }
+
+    fn perms(self) -> &'static [&'static str] {
+        match self {
+            Self::Identify => &["pw"],
+            Self::TargetPosition => &["pr", "pw", "ev"],
+            Self::CurrentPosition | Self::PositionState => &["pr", "ev"],
+            Self::Manufacturer | Self::Model | Self::Name | Self::Serial | Self::Firmware | Self::ProtocolVersion => {
+                &["pr"]
+            }
+        }
+    }
+
+    fn evented(self) -> bool {
+        self.perms().contains(&"ev")
+    }
+
+    /// `None` for write-only characteristics.
+    fn value(self, accessory: Accessory, snapshot: &Snapshot) -> Option<Val> {
+        let text = |s: &str| Some(Val::Text(s.to_owned()));
+        let position = |i: usize| snapshot.blinds[i];
+        match (self, accessory) {
+            (Self::Identify, _)
+            | (Self::CurrentPosition | Self::TargetPosition | Self::PositionState, Accessory::Bridge) => None,
+            (Self::Manufacturer, _) => text("Somfy"),
+            (Self::Firmware, _) => text(env!("CARGO_PKG_VERSION")),
+            (Self::Model, Accessory::Bridge) => text("Telis 4 Bridge"),
+            (Self::Model, Accessory::Blind(_)) => text("Telis 4"),
+            (Self::Name, Accessory::Bridge) => text("Somfy Bridge"),
+            (Self::Name, Accessory::Blind(i)) => Some(Val::Text(format!("Blind {}", i + 1))),
+            (Self::Serial, Accessory::Bridge) => text("somfy-bridge"),
+            (Self::Serial, Accessory::Blind(i)) => Some(Val::Text(format!("somfy-L{}", i + 1))),
+            (Self::ProtocolVersion, _) => text("1.1.0"),
+            (Self::CurrentPosition, Accessory::Blind(i)) => Some(Val::Uint8 { value: position(i).current, max: 100 }),
+            (Self::TargetPosition, Accessory::Blind(i)) => Some(Val::Uint8 { value: position(i).target, max: 100 }),
+            (Self::PositionState, Accessory::Blind(i)) => Some(Val::Uint8 { value: position(i).state(), max: 2 }),
+        }
+    }
+
+    fn describe(self, accessory: Accessory, snapshot: &Snapshot) -> Value {
+        let mut out = json!({ "iid": self.iid(), "type": self.hap_type(), "perms": self.perms() });
+        let extra = match self.value(accessory, snapshot) {
+            None => json!({ "format": "bool" }),
+            Some(Val::Text(value)) => json!({ "format": "string", "value": value }),
+            Some(Val::Uint8 { value, max }) => {
+                json!({ "format": "uint8", "value": value, "minValue": 0, "maxValue": max, "minStep": 1 })
+            }
+        };
+        if let (Some(out), Value::Object(extra)) = (out.as_object_mut(), extra) {
+            out.extend(extra);
+        }
+        out
+    }
+}
+
+impl Val {
+    fn json(self) -> Value {
+        match self {
+            Self::Text(s) => json!(s),
+            Self::Uint8 { value, .. } => json!(value),
+        }
+    }
+}
+
+/// HAP status codes used in characteristic responses.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Status {
+    ReadOnly = -70404,
+    WriteOnly = -70405,
+    NoNotification = -70406,
+    NotFound = -70409,
+    InvalidValue = -70410,
+}
+
+fn accessories(snapshot: &Snapshot) -> Value {
+    let list: Vec<Value> = Accessory::EVERY
+        .into_iter()
+        .map(|a| {
+            let chars = |cs: &[Char]| cs.iter().map(|c| c.describe(a, snapshot)).collect::<Vec<_>>();
+            let (service_type, service_chars) = a.service();
+            json!({
+                "aid": a.aid(),
+                "services": [
+                    { "iid": 1, "type": "3E", "characteristics": chars(&INFO) },
+                    { "iid": 8, "type": service_type, "characteristics": chars(service_chars) },
+                ],
+            })
+        })
+        .collect();
+    json!({ "accessories": list })
+}
+
+/// `GET /characteristics?id=1.2,2.9`.
+fn read(ids: &str, snapshot: &Snapshot) -> Value {
+    let parsed: Option<Vec<(u64, u64)>> = ids
+        .split(',')
+        .map(|pair| {
+            let (aid, iid) = pair.split_once('.')?;
+            Some((aid.parse().ok()?, iid.parse().ok()?))
+        })
+        .collect();
+    let entries: Vec<Value> = match parsed {
+        None => vec![json!({ "aid": 0, "iid": 0, "status": Status::InvalidValue as i32 })],
+        Some(ids) => ids
+            .into_iter()
+            .map(|(aid, iid)| {
+                let result = Accessory::resolve(aid, iid)
+                    .ok_or(Status::NotFound)
+                    .and_then(|(a, c)| c.value(a, snapshot).ok_or(Status::WriteOnly));
+                match result {
+                    Ok(value) => json!({ "aid": aid, "iid": iid, "value": value.json() }),
+                    Err(status) => json!({ "aid": aid, "iid": iid, "status": status as i32 }),
+                }
+            })
+            .collect(),
+    };
+    json!({ "characteristics": entries })
+}
+
+#[derive(serde::Deserialize)]
+struct Write {
+    aid: Option<u64>,
+    iid: Option<u64>,
+    value: Option<Value>,
+    ev: Option<bool>,
+}
+
+/// `PUT /characteristics`: event subscriptions and target-position writes.
+/// Returns `None` for 204 (all succeeded), else the 207 body.
+async fn write(
+    writes: Vec<Write>,
+    subscriptions: &mut HashSet<(u64, u64)>,
+    blinds: &Arc<Blinds>,
+) -> anyhow::Result<Option<Value>> {
+    let mut targets = Vec::new();
+    let statuses: Vec<(u64, u64, Option<Status>)> = writes
+        .into_iter()
+        .map(|w| {
+            let Some((aid, iid)) = w.aid.zip(w.iid) else { return (0, 0, Some(Status::InvalidValue)) };
+            let status = match (Accessory::resolve(aid, iid), w.ev) {
+                (None, _) => Some(Status::NotFound),
+                (Some((_, c)), Some(_)) if !c.evented() => Some(Status::NoNotification),
+                (Some(_), Some(true)) => {
+                    subscriptions.insert((aid, iid));
+                    None
+                }
+                (Some(_), Some(false)) => {
+                    subscriptions.remove(&(aid, iid));
+                    None
+                }
+                (Some((_, Char::Identify)), None) => None,
+                (Some((Accessory::Blind(i), Char::TargetPosition)), None) => {
+                    let value = w.value.as_ref().and_then(Value::as_u64);
+                    match value.and_then(|v| u8::try_from(v).ok()).and_then(|v| v.try_into().ok()) {
+                        Some(percent) => {
+                            targets.push((i, percent));
+                            None
+                        }
+                        None => Some(Status::InvalidValue),
+                    }
+                }
+                (Some(_), None) => Some(Status::ReadOnly),
+            };
+            (aid, iid, status)
+        })
+        .collect();
+    blinds.move_to(&targets).await?;
+    if statuses.iter().all(|(_, _, s)| s.is_none()) {
+        return Ok(None);
+    }
+    let entries: Vec<Value> = statuses
+        .into_iter()
+        .map(|(aid, iid, s)| json!({ "aid": aid, "iid": iid, "status": s.map_or(0, |s| s as i32) }))
+        .collect();
+    Ok(Some(json!({ "characteristics": entries })))
+}
+
+/// Characteristic events a subscriber should hear about between two snapshots.
+fn events(subscriptions: &HashSet<(u64, u64)>, before: &Snapshot, after: &Snapshot) -> Option<Value> {
+    let changed: Vec<Value> = (0..4)
+        .map(Accessory::Blind)
+        .flat_map(|a| COVERING.map(|c| (a, c)))
+        .filter(|(a, c)| subscriptions.contains(&(a.aid(), c.iid())))
+        .filter_map(|(a, c)| {
+            let (old, new) = (c.value(a, before)?.json(), c.value(a, after)?.json());
+            (old != new).then(|| json!({ "aid": a.aid(), "iid": c.iid(), "value": new }))
+        })
+        .collect();
+    (!changed.is_empty()).then(|| json!({ "characteristics": changed }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blinds::Position;
+    use crate::model::Channel;
+
+    fn snapshot(current: u8, target: u8) -> Snapshot {
+        Snapshot { selected: Channel::L1, blinds: [Position { current, target }; 4] }
+    }
+
+    #[test]
+    fn accessory_database_keeps_its_ids() {
+        let db = accessories(&snapshot(100, 100));
+        let blind = &db["accessories"][2];
+        assert_eq!(blind["aid"], 3);
+        assert_eq!(blind["services"][1]["type"], "8C");
+        let target = &blind["services"][1]["characteristics"][1];
+        assert_eq!((target["iid"].as_u64(), target["type"].as_str()), (Some(10), Some("7C")));
+        assert_eq!(db["accessories"][0]["services"][1]["characteristics"][0]["iid"], 9);
+        assert_eq!(db["accessories"][0]["services"][0]["characteristics"][5]["format"], "bool");
+    }
+
+    #[test]
+    fn reads_report_values_and_errors() {
+        let body = read("2.9,2.11,1.2,9.9", &snapshot(40, 70));
+        let statuses: Vec<&Value> = body["characteristics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| if c["value"].is_null() { &c["status"] } else { &c["value"] })
+            .collect();
+        assert_eq!(statuses, [&json!(40), &json!(1), &json!(-70405), &json!(-70409)]);
+        assert_eq!(read("x", &snapshot(0, 0))["characteristics"][0]["status"], -70410);
+    }
+
+    #[test]
+    fn events_follow_subscriptions_and_changes() {
+        let subs = HashSet::from([(2, 9), (3, 11)]);
+        let body = events(&subs, &snapshot(100, 100), &snapshot(100, 50)).unwrap();
+        assert_eq!(body["characteristics"], json!([{ "aid": 3, "iid": 11, "value": 0 }]));
+        assert!(events(&subs, &snapshot(50, 50), &snapshot(50, 50)).is_none());
+    }
+}

@@ -1,245 +1,152 @@
 # Architecture
 
-`somfy` is a single Rust binary that exposes one Somfy blind installation through a web UI, HTTP/SSE/WebSocket APIs, native HomeKit, and an operator CLI. The same command model drives three interchangeable hardware backends: a wired Telis remote, a direct RTS radio, or a fake driver for development.
-
-The important architectural rule is that transports do not know which driver is active. Hardware selection is runtime configuration, while the user-facing control surface stays stable.
+`somfy` is a single Rust binary that drives Somfy RTS blinds from a Raspberry Pi through a CC1101 radio. It exposes them through a web UI, an HTTP/SSE/WebSocket API, native HomeKit, and a small operator CLI.
 
 ## System Context
 
 ```mermaid
 flowchart LR
   user["Browser / PWA"] -->|"HTTP · SSE · WS"| somfy["somfy binary"]
-  api["API clients"] -->|"HTTP · WS"| somfy
+  api["API clients · somfy remote"] -->|"HTTP · WS"| somfy
   home["Apple Home"] -->|"HAP TCP :5010"| somfy
-  operator["Operator CLI"] -->|"local commands"| somfy
 
-  somfy -->|"GPIO button pulses + LED reads"| telis["Telis 4 remote"]
-  somfy -->|"CC1101 OOK waveform"| rts["Somfy RTS motors"]
-  somfy -->|"state only"| fake["Fake driver"]
+  somfy -->|"SPI config + GDO0 waveform via pigpiod"| cc1101["CC1101 @ 433.42 MHz"]
+  cc1101 -->|"RTS frames"| motors["Somfy RTS motors"]
 
   somfy -->|"systemd unit · config · state"| host["Raspberry Pi host"]
 ```
-
-At runtime there are two broad responsibilities in the binary:
-
-- **Blind control:** accept commands, serialize hardware access, update live state, and publish position/selection events.
-- **Host management:** install, upgrade, diagnose, configure, and operate the systemd service on the Pi.
-
-The operator commands support the service, but they are not in the live command path. The reasoning behind the main design choices is collected in [Architectural Decisions](#architectural-decisions).
 
 ## Control Plane
 
 ```mermaid
 flowchart TB
-  subgraph clients["Clients"]
-    pwa["Preact PWA"]
-    rest["HTTP clients"]
-    ws["WebSocket clients"]
-    hk["Apple Home"]
-    remote["somfy remote"]
-  end
+  pwa["Preact PWA"] --> axum
+  rest["HTTP / WS clients"] --> axum
+  remote["somfy remote"] --> axum
+  hk["Apple Home"] --> hap
 
-  subgraph transports["Transport adapters"]
-    axum["HTTP/SSE/WS server"]
-    hap["HAP server"]
-    cli["CLI HTTP client"]
-  end
+  axum["axum server (server.rs)"] -->|"model::Request"| blinds
+  hap["HAP server (hap/)"] -->|"move_to"| blinds
 
-  subgraph application["Application core"]
-    controller["Validation · operation queue · targeting · position events"]
-    router["Driver router"]
-  end
+  blinds["blinds::Blinds<br/>mutex · positions · timed moves"] -->|"send(channel, button)"| tx["rts::Transmitter<br/>rolling codes"]
+  tx --> radio{"Radio"}
+  radio -->|"driver = fake"| log["log frame"]
+  radio -->|"driver = rts"| hw["CC1101 + pigpiod"]
 
-  subgraph drivers["Runtime-selected driver"]
-    telis["Telis GPIO"]
-    rts["RTS radio"]
-    fake["Fake"]
-  end
-
-  pwa --> axum
-  rest --> axum
-  ws --> axum
-  remote --> cli --> axum
-  hk --> hap
-
-  axum --> controller
-  hap --> controller
-  controller --> router
-  router --> telis
-  router --> rts
-  router --> fake
+  blinds -. "Snapshot watch" .-> axum
+  blinds -. "Snapshot watch" .-> hap
 ```
 
-The HTTP/SSE/WS server is axum, bound to `127.0.0.1:5002`; it validates requests (`src/service/`) before they reach the controller. HomeKit uses the same controller and driver router, but applies its own protocol semantics and accessory model before dispatching commands.
+| Module          | Role                                                                                                   |
+| --------------- | ------------------------------------------------------------------------------------------------------ |
+| `src/model.rs`  | `Channel` (`L1`–`L4`, `ALL`), `Percent` (0–100), `Button`, and the wire/CLI `Request` enum.            |
+| `src/blinds.rs` | `Blinds`, the one controller: selection, estimated positions, timed partial moves, `positions.json`.   |
+| `src/rts.rs`    | Frame encoding, waveform, rolling codes (`rts.json`), and the `Transmitter` with its `Radio`.          |
+| `src/server.rs` | HTTP API and embedded PWA on `127.0.0.1:5002`.                                                         |
+| `src/hap/`      | Native HomeKit bridge on port `5010` ([HAP.md](HAP.md)).                                               |
+| `src/config.rs` | `/etc/somfy/config.toml`, state directory, atomic writes.                                              |
+| `src/ops.rs`    | `install`, `upgrade`, `homekit`, and the `remote` HTTP client.                                         |
 
-The CLI has two modes:
+## Drivers
 
-- Local operator commands such as `install`, `upgrade`, `doctor`, and `config` manipulate host state or service configuration.
-- `somfy remote ...` acts like an API client and posts to the running service.
+There is no driver abstraction. `rts::Transmitter` always owns the rolling codes; the `driver` key only picks its `Radio`:
 
-## Boundaries
+| `driver` | Effect                                                                                        |
+| -------- | --------------------------------------------------------------------------------------------- |
+| `rts`    | Configures the CC1101 over spidev and clocks frames out through pigpiod. Default on Linux ARM. |
+| `fake`   | Logs each frame; nothing is transmitted. Rolling codes still advance in `rts.json`. Default elsewhere. |
 
-### Transport Boundary
+Unknown top-level config keys are ignored, so older configs with `[gpio]` / `[telis]` tables still load; `driver = "telis"` no longer parses.
 
-Transport adapters parse protocol-specific input and return protocol-specific output, but they never implement hardware behavior. `POST /command`, WebSocket text messages, and `somfy remote` all send the same JSON body, for example `{"command":"target","channel":"L2","value":50}`:
+## Wire API
 
-| `command`            | `channel` (`L1`-`L4`, `ALL`)                                       | `value`             |
-| -------------------- | ------------------------------------------------------------------ | ------------------- |
-| `up`, `down`, `stop` | Optional. Given: acts on that channel. Omitted: current selection. | —                   |
-| `select`             | Optional. Given: selects it. Omitted: advances to the next one.    | —                   |
-| `prog`, `prog_long`  | Required (pairing must name its channel). RTS driver only.         | —                   |
-| `target`             | Optional, as for `up`.                                             | `0`-`100`, required |
+`POST /command`, WebSocket text frames, and `somfy remote` share one serde-tagged enum, `model::Request` (`deny_unknown_fields`):
 
-`POST /command` answers `200` on success, `400` when validation rejects the request (including a pairing command the active driver can't perform), and `500` when the driver itself fails. A body that doesn't deserialize, such as an unknown `command`, is rejected earlier by axum's JSON extractor.
+| `command`            | `channel` (`L1`–`L4`, `ALL`)                                   | `value`           |
+| -------------------- | -------------------------------------------------------------- | ----------------- |
+| `up`, `down`, `stop` | Optional; omitted means the current selection.                 | —                 |
+| `select`             | Optional; omitted advances to the next channel.                | —                 |
+| `prog`, `prog_long`  | Required.                                                      | —                 |
+| `target`             | Optional, as for `up`.                                         | `0`–`100`, required |
 
-Live state is pushed through:
+Example: `{"command":"target","channel":"L2","value":50}`, or from the CLI `somfy remote target 50 L2`, `somfy remote prog-long L3`. `somfy remote status` prints the selection and `somfy remote watch` follows it.
 
-- SSE for the PWA's primary state stream.
-- WebSocket for bidirectional API clients.
-- HAP event notifications for Apple Home.
+| Route           | Behavior                                                                                                                  |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `POST /command` | `200` on success, `500` with the error text when the radio fails. Malformed bodies are rejected by axum's `Json` extractor (e.g. `422` for an unknown command, a missing channel on `prog`, or `value` > 100). |
+| `GET /channel`  | Selected channel as plain text.                                                                                           |
+| `GET /events`   | SSE `selection` events: the current channel on connect, then each change.                                                 |
+| `GET /ws`       | Pushes the selected channel as text; accepts `Request` JSON text frames (invalid ones are logged and ignored). Pings every 30 s. |
+| fallback        | Embedded PWA (`app/dist`, via rust-embed). In development, use the Vite dev server on port 5173, which proxies the API.   |
 
-### Application Boundary
+## Controller
 
-The application core owns the rules that should be consistent across clients:
+`blinds::Blinds` is the only path to the radio:
 
-- whether a command shape is valid;
-- whether pairing commands are supported by the active driver;
-- how optional target channels are resolved;
-- when selection changes are broadcast;
-- how inferred position updates are generated after movement commands.
-
-The system has no motor position sensors. Position is an application-level inference: successful `up` maps to open (`100`), successful `down` maps to closed (`0`), and `target` moves from the cached current position to the requested percentage using [configured travel times](HARDWARE.md#timed-positioning). `ALL` fans out to the individual channels so HomeKit and API clients remain consistent.
-
-### Driver Boundary
-
-The driver router is the hardware seam. Every driver exposes the same command operations and selected-channel stream — the stream itself is one shared `driver::Selection` (the `watch` pair plus its accessors) rather than a per-driver copy — but each driver has different physical constraints:
-
-| Driver  | Architecture Role                                                           | State Source              |
-| ------- | --------------------------------------------------------------------------- | ------------------------- |
-| `fake`  | Development and CI backend with no hardware effects.                        | In-memory state.          |
-| `telis` | Presses a wired Telis 4 remote and reads LEDs to observe selected channel.  | Physical remote LEDs.     |
-| `rts`   | Acts as five virtual RTS remotes (`L1`-`L4`, `ALL`) through a CC1101 radio. | Persisted RTS state file. |
-
-All drivers are compiled into the binary. The active driver is selected by `/etc/somfy/config.toml` at startup. Without a config file, Linux ARM builds (the Pi) default to Telis and every other target defaults to fake.
-
-## Runtime Flows
-
-### Web Command
+- **Serialization.** A `tokio::sync::Mutex` is held for the whole of every press, move, and timed-move completion, so commands never interleave. Radio I/O runs in `spawn_blocking`.
+- **State.** One `watch::Sender<Snapshot>` holds `selected: Channel` and `[Position { current, target }; 4]`. SSE/WS derive selection changes from it; each HAP connection diffs snapshots for events. Motion state (opening / closing / stopped) is derived from `target` vs `current`, never stored.
+- **Selection** is UI state only: it is not persisted and starts at `L1`.
+- **Positions** are estimates; there are no sensors. `up` sets 100, `down` sets 0, `stop` freezes the current estimate. `target` drives up or down, then sends `stop` after the proportional travel time from [timed positioning](HARDWARE.md#timed-positioning). Endpoint targets (0/100) send no `stop`. When all four blinds head the same way, one `ALL` frame starts them.
+- **Timed moves** are tasks in a `JoinSet`, with a per-blind `AbortHandle`. An `up` / `down` / `stop` press on a blind cancels its timed move; a new target replaces it.
+- **Persistence.** Whenever a `current` value changes, `positions.json` is rewritten. `prog` / `prog_long` do not touch positions.
 
 ```mermaid
 sequenceDiagram
-  participant UI as PWA / API client
-  participant HTTP as HTTP or WS route
-  participant Controller as Blind controller
-  participant Driver as Active driver
+  participant C as Client (HTTP / WS / HAP)
+  participant B as Blinds
+  participant T as Transmitter
+  participant W as Snapshot watch
 
-  UI->>HTTP: command + optional channel/value
-  HTTP->>Controller: validate and execute client command
-  Controller->>Driver: target channel or use selection
-  Driver-->>Controller: success or error
-  Controller-->>HTTP: result
-  Controller-->>UI: selection / position events
+  C->>B: target 50 on L2
+  B->>T: Down on L2
+  B->>W: L2 target = 50 (closing)
+  B-->>C: OK
+  Note over B: timed task sleeps travel(100 → 50)
+  B->>T: Stop on L2
+  B->>W: L2 current = target = 50 (stopped)
+  B->>B: save positions.json
 ```
 
-Request shapes are in the [Transport Boundary](#transport-boundary) table. Commands with an explicit channel act on that channel directly; `select` is the only command that changes the public selection.
-
-### HomeKit Command
-
-```mermaid
-sequenceDiagram
-  participant Home as Apple Home
-  participant HAP as HAP server
-  participant HK as HomeKit adapter
-  participant Controller as Blind controller
-  participant Driver as Active driver
-  participant Cache as Controller position cache
-
-  Home->>HAP: encrypted characteristic write
-  HAP->>HK: target position update
-  HK->>Controller: set target position
-  Controller->>Cache: store target + moving state
-  Controller-->>HK: position broadcast (target/moving)
-  HK-->>HAP: EVENT notification
-  Controller->>Driver: target channel directly
-  Driver-->>Controller: success or error
-  Controller->>Driver: stop after proportional travel time for interior targets
-  Controller->>Cache: persist estimated current position
-  Controller-->>HK: position broadcast (current/stopped)
-  HK-->>HAP: EVENT notification
-```
-
-HomeKit is opt-in (`homekit = true` in config). It exposes four `WindowCovering` accessories: `L1`-`L4`. The HomeKit adapter translates target-position characteristic writes into controller target-position requests, then publishes the resulting position deltas back as HAP events. HAP protocol details and write semantics live in [HAP.md](HAP.md).
-
-### RTS Transmission
-
-Before emitting RF, the RTS driver reserves a block of rolling codes on disk, and it advances the in-memory code only after pigpiod has clocked the waveform out successfully. A crash may therefore skip unused codes. That is intentional: losing spare codes is safer than replaying an old code that a motor has already accepted. The step-by-step flow is in [RTS_DRIVER.md](RTS_DRIVER.md#transmission-flow).
-
-## Concurrency Model
-
-Blind operations are serialized at the controller boundary. HTTP, WebSocket, CLI remote, and HomeKit all enter the same controller queue before they reach a driver. This makes each client command atomic before it reaches driver-specific targeting or selection behavior.
-
-Drivers still keep local locks around hardware resources:
-
-- Telis uses one execution lock around GPIO output and selection sequences.
-- RTS uses one transmission lock around radio configuration and pigpiod waveform operations.
-
-The controller lock is the application-level ordering rule. Driver locks are internal safety guards for hardware resources and driver state; they remain useful if driver code is tested directly or a future path accidentally bypasses the controller.
-
-WebSocket commands are spawned as their own tasks, so connection keepalives and selection updates keep flowing while a command waits behind the controller queue.
-
-Selection notifications and position broadcasts are separate from operation and hardware locks, so observers can continue receiving state while a command is queued or executing.
-
-Live state uses two notification channels:
-
-- **Selection** — `watch` from the active driver through `BlindController::subscribe_selection()`; consumed by SSE `/events` and WebSocket.
-- **Positions** — `BlindController::subscribe_positions` broadcast after inferred moves and timed motion, always emitted outside the operation lock. The controller never calls into HAP: HomeKit consumes this broadcast through a single bridge task (see [HAP.md](HAP.md#connection-lifecycle)). Don't add a controller-side HAP sink or callback.
-
-These locks are correctness mechanisms, not trust boundaries. They prevent malformed timing and state races; they do not authenticate clients.
+On SIGINT/SIGTERM, `serve` waits up to 60 s for timed moves so their final `stop` goes out and the result is saved; a second signal exits immediately. A crash or power loss mid-move is not covered: the blind runs to its limit and the saved position keeps the pre-move value.
 
 ## Persistence
 
-Runtime state lives in `$STATE_DIRECTORY` (set by systemd's `StateDirectory=somfy`), else `SOMFY_STATE_DIR`, else `/var/lib/somfy` in release builds and `./hap-state` in debug builds.
+State lives in `$STATE_DIRECTORY` (systemd `StateDirectory=somfy`), else `SOMFY_STATE_DIR`, else `/var/lib/somfy` (release) or `./hap-state` (debug). Files are written mode `0600` via fsynced temp file + rename.
 
-| File             | Owner                                   | Purpose                                                                   |
-| ---------------- | --------------------------------------- | ------------------------------------------------------------------------- |
-| `rts.json`       | RTS driver                              | Virtual remote IDs, selected RTS channel, and rolling-code reserves.      |
-| `hap.json`       | HAP state                               | HomeKit identity, setup data, long-term key, config number, and pairings. |
-| `positions.json` | Position cache (`positioning/state.rs`) | Last inferred blind positions per accessory (read-only on reload).        |
+| File             | Owner         | Contents                                                                     |
+| ---------------- | ------------- | ---------------------------------------------------------------------------- |
+| `rts.json`       | `rts.rs`      | Per-channel remote ID and rolling-code reserve ([RTS_DRIVER.md](RTS_DRIVER.md#rolling-codes)). |
+| `positions.json` | `blinds.rs`   | Last estimated position per blind, keyed `"2"`–`"5"` (HomeKit aids).         |
+| `hap.json`       | `hap/state.rs`| HomeKit identity and pairings ([HAP.md](HAP.md#persistent-state)).           |
 
-State files are written with a temp-file plus atomic rename pattern. Security-sensitive HomeKit state is stored with restrictive permissions. The service does not replay persisted positions into GPIO or RF on startup; position state is for client continuity, not physical reconciliation.
+Persisted positions are never replayed to the radio on startup.
 
-A timed move's `stop` and final position exist only in memory until the move completes. On SIGINT/SIGTERM, `serve` therefore waits for in-flight timed moves (up to 60 seconds; a second signal skips the wait) so a restart or upgrade mid-move still stops the blind at its target and saves the result. A crash or power loss mid-move is not covered: the blind runs to its limit and the saved position stays at the pre-move value until the next move.
+## Deployment
 
-## Deployment Architecture
+The release artifact is one binary with the PWA embedded and git SHA / build date in `--version`. Operator commands:
 
-The release artifact is one binary:
+- `somfy install [--user]` (root, idempotent): writes a default config if missing; when `driver = "rts"`, installs pigpio if needed and configures it loopback-only (`pigpiod -l`); renders `/etc/systemd/system/somfy.service` (service user defaults to `$SUDO_USER`); chowns the state directory to the service user; enables and restarts the service. Re-run it after editing `/etc/somfy/config.toml`.
+- `somfy upgrade [--nightly]` (root): downloads the latest release, verifies it against `SHA256SUMS`, smoke-runs `--version`, renames it over `/usr/local/bin/somfy`, refreshes the unit, and restarts. There is no rollback.
+- `somfy homekit [--reset]`: see [HAP.md](HAP.md#pairing).
 
-- clap subcommands provide the operator and remote CLI;
-- the axum server serves HTTP, SSE, WebSocket, and embedded PWA assets on `127.0.0.1:5002`;
-- when `homekit = true`, the HAP server runs a separate TCP listener on port `5010`;
-- driver implementations are all present and selected by config;
-- build metadata is embedded at compile time for `--version`, `doctor`, and upgrade reporting.
-
-`somfy install` writes the systemd unit and prepares driver prerequisites. If the resolved driver is RTS, install/configuration also ensures pigpiod is loopback-only because pigpiod has no authentication. `somfy upgrade` downloads a new release, verifies it, swaps the binary, restarts the service, and rolls back if the replacement fails to come up.
-
-`somfy doctor` is the deployment health contract. It checks unit drift, service state, permissions, updates, deployed version, and driver-specific prerequisites. HomeKit pairing lifecycle is intentionally kept under `somfy homekit ...`.
+Restarts and logs go through `systemctl` / `journalctl -u somfy` directly. The unit (`assets/somfy.service.tmpl`) runs as the service user with `ProtectSystem=strict`, no capabilities, and `DevicePolicy=closed` allowing only the configured SPI device; GPIO is driven by pigpiod, not by `somfy`.
 
 ## Architectural Decisions
 
-| Decision                      | Why It Exists                                                                                   | Tradeoff                                                                 |
-| ----------------------------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| Runtime driver selection      | One UI/API can support wired Telis, direct RTS, and development without rebuilding.             | Driver-specific behavior must be normalized at the application boundary. |
-| One controller queue          | Client commands, GPIO pulses, selection changes, and RF transmissions never interleave.         | A slow command delays every other client's command.                      |
-| Single self-managing binary   | The Pi is an appliance: install, upgrade, health checks, and rollback ship in the CLI.          | Deployment logic (systemd, pigpiod setup, rollback) lives in this repo.  |
-| Telis LEDs as selection truth | The physical remote may be changed outside the app, so LEDs are the most accurate state source. | Selection changes require debounce logic and GPIO input wiring.          |
-| RTS write-ahead rolling codes | Prevents replay after crashes or partial transmissions.                                         | Crashes can intentionally burn unused reserved codes.                    |
-| Native HAP server             | Removes Homebridge and Node from the appliance.                                                 | The repo owns HAP protocol, crypto, pairing, and event semantics.        |
-| pigpiod for RTS timing        | 640 microsecond Manchester half-symbols need timing outside the async runtime.                  | The Pi must run a local pigpiod daemon locked to loopback.               |
-| Inferred positions            | Gives HomeKit and the UI useful state without motor encoders.                                   | State is a timing-based estimate, not measured blind position.           |
+| Decision                       | Why                                                                                        | Tradeoff                                                               |
+| ------------------------------ | ------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------- |
+| One controller, one mutex      | Presses, timed stops, and selection changes can never interleave on the radio.             | A slow transmit delays every other client.                             |
+| One `watch<Snapshot>`          | Every observer (SSE, WS, each HAP connection) derives what it needs from the same state.   | Observers see the latest state, not every intermediate one.            |
+| Derived motion state           | Opening/closing/stopped cannot drift from positions.                                       | —                                                                      |
+| Runtime `fake` radio           | Develop and test the full stack without hardware, with real rolling-code bookkeeping.      | —                                                                      |
+| RTS write-ahead rolling codes  | No code is ever replayed after a crash.                                                    | A crash can burn up to 16 unused codes per channel.                    |
+| pigpiod for RTS timing         | 640 µs Manchester half-symbols need DMA timing outside the async runtime.                  | A local pigpiod daemon, locked to loopback because it is unauthenticated. |
+| Native HAP server              | No Homebridge or Node on the appliance.                                                    | The repo owns HAP protocol, crypto, and pairing.                       |
+| Estimated positions            | Useful state for HomeKit and the UI without encoders.                                      | Positions are timing estimates.                                        |
+| Single self-managing binary    | Install and upgrade ship in the CLI.                                                       | systemd and pigpiod setup live in this repo.                           |
 
 ## Related Docs
 
-- The file-by-file code map lives in [CLAUDE.md](../CLAUDE.md#repo-layout).
-- [HARDWARE.md](HARDWARE.md) covers Telis wiring, CC1101 setup, GPIO behavior, and pairing workflows.
-- [RTS_DRIVER.md](RTS_DRIVER.md) is the protocol reference for RTS frames, waveform timings, rolling codes, pigpiod, and CC1101 configuration.
-- [HAP.md](HAP.md) covers HomeKit pairing, persistent identity, characteristic behavior, encrypted sessions, and event push.
+- [HARDWARE.md](HARDWARE.md): CC1101 wiring, pairing, blind timings.
+- [RTS_DRIVER.md](RTS_DRIVER.md): RTS frames, waveform, rolling codes, pigpiod, CC1101 registers.
+- [HAP.md](HAP.md): HomeKit pairing, identity, sessions, events.
