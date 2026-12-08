@@ -27,8 +27,14 @@ jobs:
         run: |
           tmp="$(mktemp -d)"
           cp /bin/true "$tmp/somfy"
-          getent group gpio >/dev/null || sudo groupadd gpio
-          cargo run --quiet --example render_unit -- "$USER" "$tmp/somfy --config /etc/somfy/config.toml serve" > "$tmp/somfy.service"
+          # Same substitutions as `somfy install` (src/ops.rs); fail on any placeholder left over.
+          sed -e "s|{{SERVICE_USER}}|$USER|" \
+              -e "s|{{EXEC_START}}|$tmp/somfy --config /etc/somfy/config.toml serve|" \
+              -e "s|{{SPI_DEVICE}}|/dev/spidev0.0|" \
+              assets/somfy.service.tmpl > "$tmp/somfy.service"
+          if grep -n '{{' "$tmp/somfy.service"; then exit 1; fi
+          # The unit orders itself after pigpiod; verify looks for it next to the unit.
+          printf '[Service]\nExecStart=/bin/true\n' > "$tmp/pigpiod.service"
           systemd-analyze verify --no-pager "$tmp/somfy.service"
 
   app:
