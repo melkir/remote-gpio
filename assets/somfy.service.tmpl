@@ -1,14 +1,13 @@
 [Unit]
-Description=Somfy Telis 4 remote controller
-After=network-online.target
-Wants=network-online.target
+Description=Somfy RTS blinds controller
+After=network-online.target pigpiod.service
+Wants=network-online.target pigpiod.service
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
 [Service]
 Type=simple
 User={{SERVICE_USER}}
-Group=gpio
 ExecStart={{EXEC_START}}
 Restart=on-failure
 RestartSec=3
@@ -25,7 +24,6 @@ RestrictSUIDSGID=true
 LockPersonality=true
 PrivateTmp=true
 DevicePolicy=closed
-DeviceAllow={{GPIO_CHIP}} rw
 DeviceAllow={{SPI_DEVICE}} rw
 CapabilityBoundingSet=
 

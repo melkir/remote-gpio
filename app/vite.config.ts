@@ -14,6 +14,7 @@ export default defineConfig({
       '/command': 'http://localhost:5002',
       '/events': 'http://localhost:5002',
       '/channel': 'http://localhost:5002',
+      '/ws': { target: 'ws://localhost:5002', ws: true },
     },
   },
   plugins: [

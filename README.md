@@ -1,10 +1,10 @@
 # RemoteGPIO
 
-Self-hosted Somfy controller for Raspberry Pi with native HomeKit, a Preact PWA, and live SSE/WebSocket sync.
+Self-hosted Somfy RTS controller for Raspberry Pi with native HomeKit, a Preact PWA, and live SSE/WebSocket sync.
 
 <video src="https://github.com/user-attachments/assets/4dbb72bf-5b67-4a23-8322-f3749d19901c" autoplay loop muted playsinline></video>
 
-The service models one Somfy installation behind a small command surface. It can press a wired Telis 4 remote, transmit RTS frames through a CC1101 radio, or run with a fake driver for local development. The web API, PWA, and HomeKit all pass through the same controller and driver router; hardware selection stays in config.
+The service acts as five virtual RTS remotes (`L1`–`L4`, `ALL`) and transmits through a CC1101 radio; `driver = "fake"` logs frames instead, for local development. The web API, PWA, and HomeKit all go through the same controller.
 
 ### Quick Start
 
@@ -25,9 +25,9 @@ The script downloads the latest stable Pi binary, installs it at `/usr/local/bin
 
 Next steps:
 
-- Pick a driver: `sudo somfy config set-driver <fake|telis|rts>` (wiring and pairing in [docs/HARDWARE.md](docs/HARDWARE.md)).
-- Enable HomeKit (off by default): add `homekit = true` to `/etc/somfy/config.toml`, run `sudo somfy restart`, then `somfy homekit status` for the pairing QR. See [docs/HAP.md](docs/HAP.md).
-- Check health: `somfy doctor`.
+- Configure: edit `/etc/somfy/config.toml` (driver, blind travel times, `homekit = true`), then apply with `sudo somfy install` (idempotent). Wiring and pairing: [docs/HARDWARE.md](docs/HARDWARE.md).
+- HomeKit pairing code and QR: `somfy homekit`. See [docs/HAP.md](docs/HAP.md).
+- Logs: `journalctl -u somfy -f`.
 
 ### Upgrade
 
@@ -35,13 +35,13 @@ Next steps:
 sudo somfy upgrade
 ```
 
-Pulls the latest stable release, swaps the binary, refreshes the systemd unit, restarts the service, and rolls back if the new service fails to start.
+Pulls the latest stable release (`--nightly` for the moving build), verifies its SHA-256, checks that it runs, swaps the binary, then runs the new binary's `install` to apply its systemd unit and restart the service.
 
 ### Versioning
 
 - Push to `main` → CI cross-compiles for armv7 and refreshes the moving `nightly` prerelease.
 - Tag `vX.Y.Z` → stable release + `SHA256SUMS`.
-- `somfy --version` and `somfy doctor` report the embedded git SHA and build date.
+- `somfy --version` reports the embedded git SHA and build date.
 
 Release from a clean `main`: `mise run release --execute`. The Pi upgrades with `sudo somfy upgrade` (CI never SSHs to the device).
 

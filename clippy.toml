@@ -1,0 +1,7 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+doc-valid-idents = ["HomeKit", "WindowCovering", "PositionState", "WebSocket", "CC1101", "SUDO_USER", "XORed", "..", "docs/RTS_DRIVER.md"]
+# SRP math on arbitrary-precision integers cannot overflow.
+arithmetic-side-effects-allowed = ["num_bigint::BigUint"]

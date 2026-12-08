@@ -1,198 +1,124 @@
-use crate::controller::BlindController;
-use crate::embed;
-use crate::service::{dispatch_command, CommandError, CommandRequest};
+//! HTTP API on `127.0.0.1:5002`: `POST /command`, `GET /events` (SSE),
+//! `GET /ws`, `GET /channel`, and the embedded PWA.
+
 use anyhow::Result;
-use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{ConnectInfo, Query, State, WebSocketUpgrade};
-use axum::http::StatusCode;
+use axum::extract::{State, WebSocketUpgrade};
+use axum::http::{header, StatusCode, Uri};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
-use axum::{routing::get, Json, Router};
-use futures_util::{
-    sink::SinkExt,
-    stream::{self, StreamExt},
-};
-use serde::Deserialize;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::{SinkExt, Stream, StreamExt};
 use std::convert::Infallible;
-use std::net::SocketAddr;
 use std::sync::Arc;
-use tower_http::trace::DefaultMakeSpan;
-use tower_http::trace::TraceLayer;
-use tracing::Instrument;
+use std::time::Duration;
+use tokio::sync::watch;
 
-pub(crate) const HTTP_HOST: &str = "127.0.0.1";
-pub(crate) const HTTP_PORT: u16 = 5002;
+use crate::blinds::{Blinds, Snapshot};
+use crate::model::{Channel, Request};
 
-pub(crate) fn base_url() -> String {
-    format!("http://{HTTP_HOST}:{HTTP_PORT}")
-}
+pub const ADDR: (&str, u16) = ("127.0.0.1", 5002);
 
-/// WebSocket query parameters
-#[derive(Debug, Deserialize)]
-struct WsQueryParams {
-    name: Option<String>,
-}
-
-/// Starts the HTTP server with all routes and middleware
-pub async fn serve(controller: Arc<BlindController>) -> Result<()> {
-    let app = create_router(controller);
-    let listener = tokio::net::TcpListener::bind((HTTP_HOST, HTTP_PORT)).await?;
-    tracing::info!("Listening on http://{}", listener.local_addr()?);
-
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await?;
-
-    Ok(())
-}
-
-/// Creates the router with all routes and middleware
-fn create_router(controller: Arc<BlindController>) -> Router {
-    Router::new()
-        .route("/channel", get(handle_channel))
-        .route("/events", get(handle_events))
-        .route("/command", post(handle_command))
-        .route("/ws", get(ws_handler))
-        .fallback(embed::static_handler)
-        .with_state(controller)
-        .layer(
-            TraceLayer::new_for_http()
-                .make_span_with(DefaultMakeSpan::default().include_headers(false)),
+pub async fn serve(blinds: Arc<Blinds>) -> Result<()> {
+    let app = Router::new()
+        .route("/channel", get(|State(b): State<Arc<Blinds>>| async move { b.snapshot().selected.as_str() }))
+        .route("/events", get(events))
+        .route("/command", post(command))
+        .route(
+            "/ws",
+            get(|ws: WebSocketUpgrade, State(b): State<Arc<Blinds>>| async move { ws.on_upgrade(|s| socket(s, b)) }),
         )
+        .fallback(assets)
+        .with_state(blinds);
+    let listener = tokio::net::TcpListener::bind(ADDR).await?;
+    tracing::info!("listening on http://{}", listener.local_addr()?);
+    Ok(axum::serve(listener, app).await?)
 }
 
-/// Returns the currently-selected channel as plain text.
-async fn handle_channel(State(controller): State<Arc<BlindController>>) -> &'static str {
-    controller.current_selection().as_str()
+async fn run(blinds: &Arc<Blinds>, request: Request) -> Result<(), String> {
+    tracing::info!(?request, "command");
+    blinds.handle(request).await.map_err(|e| {
+        tracing::error!("command failed: {e:#}");
+        format!("{e:#}")
+    })
 }
 
-/// Streams channel selection changes as server-sent events.
-async fn handle_events(
-    State(controller): State<Arc<BlindController>>,
-) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
-    let mut rx = controller.subscribe_selection();
-    rx.mark_changed();
-    let stream = stream::unfold(rx, |mut rx| async move {
-        rx.changed().await.ok()?;
-        let channel = rx.borrow_and_update().as_str();
-        Some((Ok(Event::default().event("selection").data(channel)), rx))
-    });
+/// 200 on success, 500 when the radio fails. Malformed bodies never get here:
+/// the `Json` extractor rejects them with 4xx.
+async fn command(State(blinds): State<Arc<Blinds>>, Json(request): Json<Request>) -> Response {
+    match run(&blinds, request).await {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
 
+/// The selected channel now and on every change.
+fn selections(mut rx: watch::Receiver<Snapshot>) -> impl Stream<Item = Channel> {
+    let first = rx.borrow_and_update().selected;
+    futures_util::stream::once(async move { first }).chain(futures_util::stream::unfold(
+        (rx, first),
+        |(mut rx, mut last)| async move {
+            loop {
+                rx.changed().await.ok()?;
+                let selected = rx.borrow_and_update().selected;
+                if selected != last {
+                    last = selected;
+                    return Some((selected, (rx, last)));
+                }
+            }
+        },
+    ))
+}
+
+async fn events(State(blinds): State<Arc<Blinds>>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let stream = selections(blinds.subscribe()).map(|c| Ok(Event::default().event("selection").data(c.as_str())));
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
-/// Handles command requests via HTTP
-async fn handle_command(
-    State(controller): State<Arc<BlindController>>,
-    Json(payload): Json<CommandRequest>,
-) -> Response {
-    match execute_command(&controller, payload).await {
-        Ok(()) => StatusCode::OK.into_response(),
-        Err(err) => {
-            let status = if err.is_client_error() {
-                StatusCode::BAD_REQUEST
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            };
-            (status, err.to_string()).into_response()
-        }
-    }
-}
-
-async fn execute_command(
-    controller: &Arc<BlindController>,
-    payload: CommandRequest,
-) -> Result<(), CommandError> {
-    tracing::info!(
-        command = %payload.command,
-        ?payload.channel,
-        ?payload.value,
-        "remote command received"
-    );
-    if let Err(err) = dispatch_command(controller, payload).await {
-        tracing::error!(error = %err, "remote command failed");
-        return Err(err);
-    }
-    tracing::info!("remote command completed");
-    Ok(())
-}
-
-/// Handles WebSocket upgrade requests
-async fn ws_handler(
-    ws: WebSocketUpgrade,
-    State(controller): State<Arc<BlindController>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    Query(params): Query<WsQueryParams>,
-) -> impl IntoResponse {
-    let client = params.name.as_deref().unwrap_or("anonymous");
-    // Every log line for this connection, including spawned commands, carries
-    // the client identity through this span.
-    let span = tracing::info_span!("ws", client, port = addr.port());
-    span.in_scope(|| tracing::info!("new WebSocket connection"));
-    ws.on_upgrade(move |socket| websocket(socket, controller).instrument(span))
-}
-
-/// Manages WebSocket connections and message handling
-async fn websocket(stream: WebSocket, controller: Arc<BlindController>) {
-    let (mut sink, mut stream) = stream.split();
-    let mut rx_channel = controller.subscribe_selection();
-    let mut ping_interval = tokio::time::interval(std::time::Duration::from_secs(30));
-
-    // Send initial channel state. `borrow_and_update` marks the current value
-    // as seen so the first `changed()` reports a real change rather than
-    // immediately re-sending what was just written.
-    let selection = rx_channel.borrow_and_update().as_str();
-    if sink.send(Message::Text(selection.into())).await.is_err() {
-        return;
-    }
-
+/// Bidirectional API for non-browser clients: pushes the selection as text,
+/// accepts the `POST /command` JSON as text frames.
+async fn socket(socket: WebSocket, blinds: Arc<Blinds>) {
+    let (mut tx, mut rx) = socket.split();
+    let mut updates = Box::pin(selections(blinds.subscribe()));
+    let mut ping = tokio::time::interval(Duration::from_secs(30));
     loop {
-        tokio::select! {
-            // Send periodic ping to keep connection alive
-            _ = ping_interval.tick() => {
-                if sink.send(Message::Ping(Bytes::new())).await.is_err() {
-                    break;
+        let sent = tokio::select! {
+            Some(channel) = updates.next() => tx.send(Message::Text(channel.as_str().into())).await,
+            _ = ping.tick() => tx.send(Message::Ping(axum::body::Bytes::new())).await,
+            message = rx.next() => match message {
+                Some(Ok(Message::Text(text))) => {
+                    match serde_json::from_str::<Request>(&text) {
+                        Ok(request) => {
+                            let blinds = Arc::clone(&blinds);
+                            tokio::spawn(async move { run(&blinds, request).await });
+                        }
+                        Err(e) => tracing::warn!("invalid WebSocket command: {e}"),
+                    }
+                    Ok(())
                 }
-            }
-            // Handle channel state changes.
-            result = rx_channel.changed() => {
-                if result.is_err() {
-                    break;
-                }
-                let selection = rx_channel.borrow_and_update().as_str();
-                if sink.send(Message::Text(selection.into())).await.is_err() {
-                    break;
-                }
-            }
-            // Handle incoming messages
-            msg = stream.next() => match msg {
-                Some(Ok(Message::Text(text))) => spawn_ws_command(&controller, &text),
-                Some(Ok(_)) => {} // Ignore other message types (Pong, etc.)
-                Some(Err(_)) | None => break, // Connection closed or error
+                Some(Ok(_)) => Ok(()),
+                Some(Err(_)) | None => return,
             },
-        }
-    }
-}
-
-/// Run a WebSocket text frame as a command without blocking the socket loop.
-/// `execute_command` already logs the outcome, so the task discards it.
-fn spawn_ws_command(controller: &Arc<BlindController>, text: &str) {
-    let payload = match serde_json::from_str::<CommandRequest>(text) {
-        Ok(payload) => payload,
-        Err(e) => {
-            tracing::error!(error = %e, "invalid JSON command from WebSocket client");
+        };
+        if sent.is_err() {
             return;
         }
-    };
-    let controller = Arc::clone(controller);
-    tokio::spawn(
-        async move {
-            let _ = execute_command(&controller, payload).await;
-        }
-        .in_current_span(),
-    );
+    }
+}
+
+#[derive(rust_embed::Embed)]
+#[folder = "app/dist/"]
+#[allow_missing = true]
+struct Assets;
+
+/// Release builds embed `app/dist`; in debug builds use the Vite dev server
+/// (port 5173), which proxies the API here.
+async fn assets(uri: Uri) -> Response {
+    let path = uri.path().trim_start_matches('/');
+    let file = Assets::get(if path.is_empty() { "index.html" } else { path });
+    match file.or_else(|| Assets::get("index.html")) {
+        Some(file) => ([(header::CONTENT_TYPE, file.metadata.mimetype().to_owned())], file.data).into_response(),
+        None => (StatusCode::NOT_FOUND, "no frontend embedded; run `bun --cwd=app run dev`").into_response(),
+    }
 }
