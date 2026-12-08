@@ -35,7 +35,7 @@ Next steps:
 sudo somfy upgrade
 ```
 
-Pulls the latest stable release (`--nightly` for the moving build), verifies its SHA-256, checks that it runs, swaps the binary, refreshes the systemd unit, and restarts the service.
+Pulls the latest stable release (`--nightly` for the moving build), verifies its SHA-256, checks that it runs, swaps the binary, then runs the new binary's `install` to apply its systemd unit and restart the service.
 
 ### Versioning
 

@@ -4,7 +4,6 @@
 use anyhow::{anyhow, Error};
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::ops::Range;
 use std::str::FromStr;
 
 /// A virtual RTS remote: one blind (`L1`–`L4`) or the group (`ALL`).
@@ -41,24 +40,47 @@ impl Channel {
         }
     }
 
-    /// Indices of the blinds this channel moves.
-    pub const fn blinds(self) -> Range<usize> {
+    /// The blinds this channel moves.
+    pub const fn blinds(self) -> &'static [Blind] {
         match self {
-            Self::L1 => 0..1,
-            Self::L2 => 1..2,
-            Self::L3 => 2..3,
-            Self::L4 => 3..4,
-            Self::All => 0..4,
+            Self::L1 => &[Blind::B1],
+            Self::L2 => &[Blind::B2],
+            Self::L3 => &[Blind::B3],
+            Self::L4 => &[Blind::B4],
+            Self::All => &Blind::EVERY,
         }
     }
+}
 
-    /// The channel that addresses blind `index` alone.
-    pub const fn of_blind(index: usize) -> Self {
-        match index {
-            0 => Self::L1,
-            1 => Self::L2,
-            2 => Self::L3,
-            _ => Self::L4,
+/// One of the four blinds, each paired to its own channel.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Blind {
+    B1,
+    B2,
+    B3,
+    B4,
+}
+
+impl Blind {
+    pub const EVERY: [Self; 4] = [Self::B1, Self::B2, Self::B3, Self::B4];
+
+    /// Position in per-blind arrays.
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// 1–4, as users and HomeKit names count them.
+    pub const fn number(self) -> u8 {
+        self as u8 + 1
+    }
+
+    /// The channel that addresses this blind alone.
+    pub const fn channel(self) -> Channel {
+        match self {
+            Self::B1 => Channel::L1,
+            Self::B2 => Channel::L2,
+            Self::B3 => Channel::L3,
+            Self::B4 => Channel::L4,
         }
     }
 }
@@ -80,7 +102,7 @@ impl FromStr for Channel {
 }
 
 /// A position from 0 (closed) to 100 (open). Out-of-range values cannot exist.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "u8", into = "u8")]
 pub struct Percent(u8);
 
@@ -90,6 +112,11 @@ impl Percent {
 
     pub const fn get(self) -> u8 {
         self.0
+    }
+
+    /// `value`, capped at 100.
+    pub const fn saturating(value: u8) -> Self {
+        Self(if value > 100 { 100 } else { value })
     }
 }
 

@@ -26,7 +26,13 @@ prints the paired status, setup code, and setup URI, plus a QR code while unpair
 
 In iOS Home → Add Accessory, scan the QR code. The bridge appears as **Somfy XXXXXX** with four `WindowCovering` tiles.
 
-`somfy homekit --reset` (also as the service user) generates a new identity and setup code and drops every pairing. Restart the service afterwards (`sudo systemctl restart somfy`) so the running server picks it up.
+`somfy homekit --reset` generates a new identity and setup code and drops every pairing. It refuses to run while the service is active, since the running server would save its old identity over the reset:
+
+```bash
+sudo systemctl stop somfy
+sudo -u <service-user> somfy homekit --reset
+sudo systemctl start somfy
+```
 
 Pair-setup is refused while the bridge is already paired, and after 100 wrong setup codes until the next reset.
 

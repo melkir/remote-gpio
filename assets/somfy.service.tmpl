@@ -1,7 +1,7 @@
 [Unit]
 Description=Somfy RTS blinds controller
-After=network-online.target
-Wants=network-online.target
+After=network-online.target pigpiod.service
+Wants=network-online.target pigpiod.service
 StartLimitIntervalSec=300
 StartLimitBurst=5
 

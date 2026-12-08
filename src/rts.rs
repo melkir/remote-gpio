@@ -135,8 +135,11 @@ impl Codes {
         Ok(Self { path, remotes, next })
     }
 
-    /// The code to transmit next, persisting a fresh reserve when needed.
-    fn reserve(&mut self, channel: Channel) -> Result<(u16, u32)> {
+    /// Hand out the next code (and the remote id), persisting a fresh reserve
+    /// first when needed. A handed-out code is spent even if transmission then
+    /// fails: the motor may have heard part of it, so it must never carry a
+    /// different command.
+    fn take(&mut self, channel: Channel) -> Result<(u16, u32)> {
         let i = channel as usize;
         if self.next[i] == self.remotes[i].reserved_until {
             let mut remotes = self.remotes;
@@ -144,12 +147,9 @@ impl Codes {
             save(&self.path, &remotes)?;
             self.remotes = remotes;
         }
-        Ok((self.next[i], self.remotes[i].remote_id))
-    }
-
-    fn commit(&mut self, channel: Channel) {
-        let i = channel as usize;
-        self.next[i] = self.next[i].wrapping_add(1);
+        let code = self.next[i];
+        self.next[i] = code.wrapping_add(1);
+        Ok((code, self.remotes[i].remote_id))
     }
 }
 
@@ -223,7 +223,7 @@ pub struct Transmitter {
 impl Transmitter {
     pub fn open(config: &Config) -> Result<Self> {
         let codes = Codes::load(config::state_dir().join(STATE_FILE))?;
-        let gdo0 = config.rts.gpio.gdo0;
+        let gdo0 = config.rts.gpio.gdo0.get();
         let radio = match config.driver {
             Driver::Fake => Radio::Fake,
             Driver::Rts => {
@@ -240,10 +240,10 @@ impl Transmitter {
         Ok(Self { codes, radio, gdo0 })
     }
 
-    /// Press `button` on `channel`'s virtual remote. The code is committed only
-    /// once the waveform went out.
+    /// Press `button` on `channel`'s virtual remote. A failed transmission is
+    /// retried once with the same frame, which receivers treat as a repeat.
     pub fn send(&mut self, channel: Channel, button: Button) -> Result<()> {
-        let (code, remote) = self.codes.reserve(channel)?;
+        let (code, remote) = self.codes.take(channel)?;
         let bytes = frame(button, code, remote);
         tracing::info!(%channel, ?button, code, remote, frame = hex::encode(bytes), "rts transmit");
         let wave = wave(bytes, self.gdo0, button.frames());
@@ -254,7 +254,6 @@ impl Transmitter {
                 transmit(spi, pi, &wave)?;
             }
         }
-        self.codes.commit(channel);
         Ok(())
     }
 
@@ -365,15 +364,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(STATE_FILE);
         let mut codes = Codes::load(path.clone()).unwrap();
-        let (first, remote) = codes.reserve(Channel::L3).unwrap();
+        let (first, remote) = codes.take(Channel::L3).unwrap();
         assert_eq!(first, 1);
-        codes.commit(Channel::L3);
-        assert_eq!(codes.reserve(Channel::L3).unwrap(), (2, remote));
+        assert_eq!(codes.take(Channel::L3).unwrap(), (2, remote));
 
         // A restart resumes past the persisted reserve, never below it.
         let mut reloaded = Codes::load(path).unwrap();
-        assert_eq!(reloaded.reserve(Channel::L3).unwrap(), (1 + RESERVE, remote));
-        assert_eq!(reloaded.reserve(Channel::L1).unwrap().0, 1);
+        assert_eq!(reloaded.take(Channel::L3).unwrap(), (1 + RESERVE, remote));
+        assert_eq!(reloaded.take(Channel::L1).unwrap().0, 1);
         let ids: std::collections::BTreeSet<_> = reloaded.remotes.iter().map(|r| r.remote_id).collect();
         assert_eq!(ids.len(), 5);
     }

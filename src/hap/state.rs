@@ -22,7 +22,7 @@ pub fn path() -> PathBuf {
     config::state_dir().join("hap.json")
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HapState {
     pub device_id: String,
     /// `XXX-XX-XXX`, the SRP password.
@@ -37,7 +37,7 @@ pub struct HapState {
     pub setup_failed_attempts: u32,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pairing {
     pub identifier: String,
     #[serde(with = "hex::serde")]

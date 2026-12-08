@@ -221,14 +221,21 @@ pub fn setup(session: &mut Setup, body: &[u8], state: &mut HapState) -> (Vec<u8>
     (step.unwrap_or_else(|(m, fail)| error(m, fail)), completed)
 }
 
-fn setup_m1(session: &mut Setup, state: &HapState) -> Step {
+/// Re-checked at every step: another connection may have paired, or used up
+/// the attempts, while this exchange was in flight.
+fn pairable(state: &HapState, reply: u8) -> Result<(), (u8, Fail)> {
     if state.paired() {
-        return Err((2, Fail::Unavailable));
+        return Err((reply, Fail::Unavailable));
     }
     if state.setup_failed_attempts >= MAX_SETUP_FAILURES {
         tracing::warn!("pair-setup locked after repeated failures; run `somfy homekit --reset`");
-        return Err((2, Fail::MaxTries));
+        return Err((reply, Fail::MaxTries));
     }
+    Ok(())
+}
+
+fn setup_m1(session: &mut Setup, state: &HapState) -> Step {
+    pairable(state, 2)?;
     let mut rng = UnwrapErr(SysRng);
     let (mut salt, mut b) = ([0u8; 16], [0u8; 32]);
     rng.fill_bytes(&mut salt);
@@ -240,6 +247,7 @@ fn setup_m1(session: &mut Setup, state: &HapState) -> Step {
 }
 
 fn setup_m3(session: &mut Setup, tlv_in: &Tlv, srp: &Srp, state: &mut HapState) -> Step {
+    pairable(state, 4)?;
     let (Some(a), Some(m1)) = (tlv_in.get(PUBLIC_KEY), tlv_in.get(PROOF)) else {
         return Err((4, Fail::Authentication));
     };
@@ -254,6 +262,7 @@ fn setup_m3(session: &mut Setup, tlv_in: &Tlv, srp: &Srp, state: &mut HapState) 
 }
 
 fn setup_m5(tlv_in: &Tlv, srp_key: &[u8], state: &mut HapState) -> Step {
+    pairable(state, 6)?;
     let auth = (6, Fail::Authentication);
     let key = hkdf(srp_key, b"Pair-Setup-Encrypt-Salt", b"Pair-Setup-Encrypt-Info");
     let plain = open(&key, &label(*b"PS-Msg05"), &[], tlv_in.get(ENCRYPTED).ok_or(auth)?).ok_or(auth)?;
@@ -433,5 +442,18 @@ mod tests {
         assert!(srp.verify(&a_pub, &client_proof(b"111-22-333")).is_some());
         assert!(srp.verify(&a_pub, &client_proof(b"111-22-334")).is_none());
         assert!(srp.verify(&pad(&N), &client_proof(b"111-22-333")).is_none());
+    }
+
+    #[test]
+    fn a_stale_exchange_cannot_finish_once_paired() {
+        let mut state = HapState::generate();
+        let mut session = Setup::AwaitingProof(Box::new(Srp::new(b"111-22-333", [1; 16], &[2; 32])));
+        state.paired_controllers.push(crate::hap::state::Pairing {
+            identifier: "first".into(),
+            public_key: [0; 32],
+            admin: true,
+        });
+        let body = tlv(&[(STATE, &[3]), (PUBLIC_KEY, &[1]), (PROOF, &[0])]);
+        assert_eq!(setup(&mut session, &body, &mut state), (error(4, Fail::Unavailable), false));
     }
 }

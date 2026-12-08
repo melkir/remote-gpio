@@ -1,4 +1,4 @@
-//! Operator commands: install/refresh the systemd service, self-upgrade,
+//! Operator commands: install the systemd service, self-upgrade,
 //! HomeKit pairing info, and the `remote` HTTP client.
 
 use anyhow::{bail, Context, Result};
@@ -47,19 +47,14 @@ fn write_if_changed(path: &str, contents: &str) -> Result<bool> {
 
 /// Apply the config to the host and (re)start the service. Idempotent: run it
 /// again after editing the config.
+/// The service user is `--user`, else the installed unit's (so re-running
+/// under another admin's sudo never changes it), else the invoking sudo user.
 pub fn install(config_path: &Path, config: &Config, user: Option<String>) -> Result<()> {
-    let user = refresh(config_path, config, user)?;
-    run("systemctl", &["restart", "somfy"])?;
-    println!("somfy installed as {user} and (re)started; logs: journalctl -u somfy -f");
-    Ok(())
-}
-
-fn refresh(config_path: &Path, config: &Config, user: Option<String>) -> Result<String> {
     require_root()?;
     let current_unit = fs::read_to_string(UNIT_PATH).unwrap_or_default();
     let user = user
-        .or_else(|| std::env::var("SUDO_USER").ok().filter(|u| !u.is_empty() && u != "root"))
         .or_else(|| current_unit.lines().find_map(|l| l.strip_prefix("User=")).map(str::to_owned))
+        .or_else(|| std::env::var("SUDO_USER").ok().filter(|u| !u.is_empty() && u != "root"))
         .context("cannot tell which user should run the service; pass --user <name>")?;
     let account = nix::unistd::User::from_name(&user)?.with_context(|| format!("user {user} does not exist"))?;
 
@@ -96,7 +91,9 @@ fn refresh(config_path: &Path, config: &Config, user: Option<String>) -> Result<
             .with_context(|| format!("chown {}", path.display()))?;
     }
     run("systemctl", &["enable", "somfy"])?;
-    Ok(user)
+    run("systemctl", &["restart", "somfy"])?;
+    println!("somfy installed as {user} and (re)started; logs: journalctl -u somfy -f");
+    Ok(())
 }
 
 #[derive(serde::Deserialize)]
@@ -114,7 +111,8 @@ struct Asset {
 }
 
 /// Replace the binary with the latest stable (or nightly) release after
-/// checking its SHA-256 and that it runs, then refresh the unit and restart.
+/// checking its SHA-256 and that it runs, then let the new binary's `install`
+/// apply its own unit and restart.
 pub async fn upgrade(config_path: &Path, nightly: bool) -> Result<()> {
     require_root()?;
     let client = reqwest::Client::builder().user_agent(concat!("somfy/", env!("CARGO_PKG_VERSION"))).build()?;
@@ -164,8 +162,8 @@ pub async fn upgrade(config_path: &Path, nightly: bool) -> Result<()> {
         bail!("downloaded binary does not run: {}", String::from_utf8_lossy(&smoke.stderr).trim());
     }
     fs::rename(staged, BIN)?;
-    refresh(config_path, &Config::load(config_path)?, None)?;
-    run("systemctl", &["restart", "somfy"])?;
+    let config = config_path.to_str().context("config path is not UTF-8")?;
+    run(BIN, &["--config", config, "install"])?;
     println!("upgraded to {} ({})", release.tag_name, String::from_utf8_lossy(&smoke.stdout).trim());
     Ok(())
 }
@@ -175,9 +173,14 @@ pub async fn upgrade(config_path: &Path, nightly: bool) -> Result<()> {
 pub fn homekit(config: &Config, reset: bool) -> Result<()> {
     let path = hap_state::path();
     let state = if reset {
+        // The running server would save its old identity over the reset.
+        let active = Command::new("systemctl").args(["is-active", "--quiet", "somfy"]).status();
+        if active.is_ok_and(|s| s.success()) {
+            bail!("stop the service first: sudo systemctl stop somfy");
+        }
         let state = HapState::generate();
         state.save(&path)?;
-        println!("HomeKit identity reset; restart the service: sudo systemctl restart somfy");
+        println!("HomeKit identity reset; start the service: sudo systemctl start somfy");
         state
     } else {
         HapState::load_or_init(&path)

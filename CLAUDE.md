@@ -35,7 +35,7 @@ mise run cross-build  # armv7 release (needs `rustup target add armv7-unknown-li
 - **Lints are the contract.** `clippy::pedantic` + `-D warnings`; `unwrap`/`expect`/`panic`/`allow` attributes are denied outside tests (use `#[expect(..., reason = "...")]` if truly needed). Frontend: `strict` TS with `noUncheckedIndexedAccess`/`exactOptionalPropertyTypes`, oxlint config in `app/.oxlintrc.json`.
 - **pigpiod is loopback-only, hard.** `rts::PIGPIOD` is a constant (`127.0.0.1`/`::1`:8888) and install configures `pigpiod -l`. pigpiod is unauthenticated: any non-loopback access is a security bug.
 - **RTS timings are fixed** (patent US7860481 B2, 1280 µs bit period; cross-checked with Pi-Somfy). The only frame-count knob is `Button::ProgLong` (20 frames, pair-listen). Don't add a frame-count config.
-- **Rolling codes are write-ahead.** `Codes::reserve` persists a block of 16 before transmitting; `commit` only advances in memory after success. A crash may skip codes, never replay one.
+- **Rolling codes are write-ahead.** `Codes::take` persists a block of 16 ahead before handing out a code, and a handed-out code is spent even if transmission fails (the motor may have heard it). A crash or failure may skip codes, never reuse one for another command.
 - **Persisted formats are contracts:** `rts.json`, `hap.json`, `positions.json`, and the HAP accessory aids/iids. Changing them breaks paired remotes or iPhones.
 - **Ops are idempotent.** `sudo somfy install` applies the config (unit, pigpiod, state dir) and restarts; there are no per-setting commands. Use `systemctl`/`journalctl` for restart/logs.
 - Errors: `anyhow::Result` everywhere.

@@ -78,7 +78,7 @@ All five channels must be present with a non-zero ID. Older files that also carr
 
 1. The next code lives in memory, starting at the persisted `reserved_until`.
 2. When it reaches `reserved_until`, `reserved_until + 16` is written to disk (fsynced temp file + rename, mode `0600`) *before* the code is used.
-3. The in-memory code advances only after a successful transmission. Repeat frames within one press reuse the same code.
+3. The in-memory code advances as soon as it is handed out, even if transmission then fails: the motor may already have heard it, so it never goes out with a different command. Repeat frames within one press, and the one retry after a pigpiod error, reuse the same code.
 4. After a restart, codes resume from `reserved_until`, skipping up to 16 unused codes per channel. Receivers absorb that; a code is never replayed.
 
 Rolling the persisted code back below a motor's last-seen value desyncs that virtual remote until it is re-paired.
@@ -108,17 +108,16 @@ At startup with `driver = "rts"`: open spidev (mode 0, 4 MHz), strobe `SRES`, wr
 
 ```text
 Transmitter::send(channel, button)
-  → reserve the next rolling code (persisting a new reserve if needed)
+  → take the next rolling code (persisting a new reserve if needed)
   → encode + obfuscate the 7-byte frame, log it
   → build the pulse train (4 or 20 frames)
   → [rts only] WVNEW, WVAG, WVCRE → CC1101 STX → WVTX
                → sleep the wave duration, poll WVBSY
                → (WVHLT on failure) → WVDEL → CC1101 SIDLE
-  → on failure: reconnect to pigpiod and retry once
-  → commit the rolling code
+  → on failure: reconnect to pigpiod and retry once, same frame
 ```
 
-If both attempts fail, the code is not committed and the error reaches the client (`500` over HTTP). The `Transmitter` sits behind a mutex inside `Blinds`, so wave operations never overlap.
+If both attempts fail, the code stays spent and the error reaches the client (`500` over HTTP). The `Transmitter` sits behind a mutex inside `Blinds`, so wave operations never overlap.
 
 ## CC1101 Configuration
 

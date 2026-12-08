@@ -12,13 +12,14 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::blinds::{Blinds, Snapshot};
+use crate::model::Blind;
 
 pub use server::start;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Accessory {
     Bridge,
-    Blind(usize),
+    Blind(Blind),
 }
 
 /// Characteristics. Their iids are fixed per accessory (see [`Char::iid`]).
@@ -46,12 +47,13 @@ const INFO: [Char; 6] = [Char::Manufacturer, Char::Model, Char::Name, Char::Seri
 const COVERING: [Char; 3] = [Char::CurrentPosition, Char::TargetPosition, Char::PositionState];
 
 impl Accessory {
-    const EVERY: [Self; 5] = [Self::Bridge, Self::Blind(0), Self::Blind(1), Self::Blind(2), Self::Blind(3)];
+    const EVERY: [Self; 5] =
+        [Self::Bridge, Self::Blind(Blind::B1), Self::Blind(Blind::B2), Self::Blind(Blind::B3), Self::Blind(Blind::B4)];
 
     fn aid(self) -> u64 {
         match self {
             Self::Bridge => 1,
-            Self::Blind(i) => i as u64 + 2,
+            Self::Blind(b) => u64::from(b.number()) + 1,
         }
     }
 
@@ -118,7 +120,7 @@ impl Char {
     /// `None` for write-only characteristics.
     fn value(self, accessory: Accessory, snapshot: &Snapshot) -> Option<Val> {
         let text = |s: &str| Some(Val::Text(s.to_owned()));
-        let position = |i: usize| snapshot.blinds[i];
+        let position = |b: Blind| snapshot.blinds[b.index()];
         match (self, accessory) {
             (Self::Identify, _)
             | (Self::CurrentPosition | Self::TargetPosition | Self::PositionState, Accessory::Bridge) => None,
@@ -127,13 +129,17 @@ impl Char {
             (Self::Model, Accessory::Bridge) => text("Telis 4 Bridge"),
             (Self::Model, Accessory::Blind(_)) => text("Telis 4"),
             (Self::Name, Accessory::Bridge) => text("Somfy Bridge"),
-            (Self::Name, Accessory::Blind(i)) => Some(Val::Text(format!("Blind {}", i + 1))),
+            (Self::Name, Accessory::Blind(b)) => Some(Val::Text(format!("Blind {}", b.number()))),
             (Self::Serial, Accessory::Bridge) => text("somfy-bridge"),
-            (Self::Serial, Accessory::Blind(i)) => Some(Val::Text(format!("somfy-L{}", i + 1))),
+            (Self::Serial, Accessory::Blind(b)) => Some(Val::Text(format!("somfy-L{}", b.number()))),
             (Self::ProtocolVersion, _) => text("1.1.0"),
-            (Self::CurrentPosition, Accessory::Blind(i)) => Some(Val::Uint8 { value: position(i).current, max: 100 }),
-            (Self::TargetPosition, Accessory::Blind(i)) => Some(Val::Uint8 { value: position(i).target, max: 100 }),
-            (Self::PositionState, Accessory::Blind(i)) => Some(Val::Uint8 { value: position(i).state(), max: 2 }),
+            (Self::CurrentPosition, Accessory::Blind(b)) => {
+                Some(Val::Uint8 { value: position(b).current.get(), max: 100 })
+            }
+            (Self::TargetPosition, Accessory::Blind(b)) => {
+                Some(Val::Uint8 { value: position(b).target.get(), max: 100 })
+            }
+            (Self::PositionState, Accessory::Blind(b)) => Some(Val::Uint8 { value: position(b).state(), max: 2 }),
         }
     }
 
@@ -228,15 +234,20 @@ struct Write {
 /// `PUT /characteristics`: event subscriptions and target-position writes.
 /// Returns `None` for 204 (all succeeded), else the 207 body.
 async fn write(
-    writes: Vec<Write>,
+    writes: Vec<Value>,
     subscriptions: &mut HashSet<(u64, u64)>,
     blinds: &Arc<Blinds>,
 ) -> anyhow::Result<Option<Value>> {
     let mut targets = Vec::new();
     let statuses: Vec<(u64, u64, Option<Status>)> = writes
         .into_iter()
-        .map(|w| {
-            let Some((aid, iid)) = w.aid.zip(w.iid) else { return (0, 0, Some(Status::InvalidValue)) };
+        .map(|entry| {
+            let id = |key: &str| entry.get(key).and_then(Value::as_u64).unwrap_or(0);
+            // A malformed entry fails alone, in its own slot of the 207 reply.
+            let Ok(w) = serde_json::from_value::<Write>(entry.clone()) else {
+                return (id("aid"), id("iid"), Some(Status::InvalidValue));
+            };
+            let Some((aid, iid)) = w.aid.zip(w.iid) else { return (id("aid"), id("iid"), Some(Status::InvalidValue)) };
             let status = match (Accessory::resolve(aid, iid), w.ev) {
                 (None, _) => Some(Status::NotFound),
                 (Some((_, c)), Some(_)) if !c.evented() => Some(Status::NoNotification),
@@ -249,11 +260,11 @@ async fn write(
                     None
                 }
                 (Some((_, Char::Identify)), None) => None,
-                (Some((Accessory::Blind(i), Char::TargetPosition)), None) => {
+                (Some((Accessory::Blind(blind), Char::TargetPosition)), None) => {
                     let value = w.value.as_ref().and_then(Value::as_u64);
                     match value.and_then(|v| u8::try_from(v).ok()).and_then(|v| v.try_into().ok()) {
                         Some(percent) => {
-                            targets.push((i, percent));
+                            targets.push((blind, percent));
                             None
                         }
                         None => Some(Status::InvalidValue),
@@ -277,8 +288,9 @@ async fn write(
 
 /// Characteristic events a subscriber should hear about between two snapshots.
 fn events(subscriptions: &HashSet<(u64, u64)>, before: &Snapshot, after: &Snapshot) -> Option<Value> {
-    let changed: Vec<Value> = (0..4)
+    let changed: Vec<Value> = Blind::EVERY
         .map(Accessory::Blind)
+        .into_iter()
         .flat_map(|a| COVERING.map(|c| (a, c)))
         .filter(|(a, c)| subscriptions.contains(&(a.aid(), c.iid())))
         .filter_map(|(a, c)| {
@@ -296,6 +308,7 @@ mod tests {
     use crate::model::Channel;
 
     fn snapshot(current: u8, target: u8) -> Snapshot {
+        let (current, target) = (current.try_into().unwrap(), target.try_into().unwrap());
         Snapshot { selected: Channel::L1, blinds: [Position { current, target }; 4] }
     }
 
@@ -330,5 +343,20 @@ mod tests {
         let body = events(&subs, &snapshot(100, 100), &snapshot(100, 50)).unwrap();
         assert_eq!(body["characteristics"], json!([{ "aid": 3, "iid": 11, "value": 0 }]));
         assert!(events(&subs, &snapshot(50, 50), &snapshot(50, 50)).is_none());
+    }
+
+    #[tokio::test]
+    async fn malformed_writes_fail_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let radio = crate::rts::Transmitter::open_fake(dir.path().join("rts.json")).unwrap();
+        let blinds = Blinds::new(radio, [crate::config::Timing::default(); 4], dir.path().join("p.json"));
+        let writes =
+            vec![json!({ "aid": 2, "iid": 9, "ev": "yes" }), json!({ "aid": 3, "iid": 9, "ev": true }), json!(7)];
+        let mut subs = HashSet::new();
+        let body = write(writes, &mut subs, &blinds).await.unwrap().unwrap();
+        let statuses: Vec<_> =
+            body["characteristics"].as_array().unwrap().iter().map(|c| c["status"].clone()).collect();
+        assert_eq!(statuses, [json!(-70410), json!(0), json!(-70410)]);
+        assert_eq!(subs, HashSet::from([(3, 9)]));
     }
 }

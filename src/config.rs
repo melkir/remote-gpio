@@ -1,12 +1,14 @@
 //! `/etc/somfy/config.toml`, plus the state directory and atomic file writes.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Context, Error, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use crate::model::Percent;
 
 pub const DEFAULT_PATH: &str = "/etc/somfy/config.toml";
 pub const SYSTEM_STATE_DIR: &str = "/var/lib/somfy";
@@ -54,7 +56,34 @@ pub struct Rts {
 #[serde(default, deny_unknown_fields)]
 pub struct RtsGpio {
     /// BCM pin wired to the CC1101's GDO0 (async TX data in).
-    pub gdo0: u8,
+    pub gdo0: Bcm,
+}
+
+/// A Broadcom GPIO number (0–53), as pigpiod addresses pins.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
+pub struct Bcm(u8);
+
+impl Bcm {
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+impl TryFrom<u8> for Bcm {
+    type Error = Error;
+    fn try_from(pin: u8) -> Result<Self> {
+        if pin > 53 {
+            bail!("GPIO {pin} is not a BCM pin in 0..=53");
+        }
+        Ok(Self(pin))
+    }
+}
+
+impl From<Bcm> for u8 {
+    fn from(pin: Bcm) -> Self {
+        pin.0
+    }
 }
 
 impl Default for Rts {
@@ -65,7 +94,7 @@ impl Default for Rts {
 
 impl Default for RtsGpio {
     fn default() -> Self {
-        Self { gdo0: 18 }
+        Self { gdo0: Bcm(18) }
     }
 }
 
@@ -86,12 +115,35 @@ impl Positioning {
 
 /// Measured full-travel times of one blind. `slack_ms` is the part of a full
 /// open that happens before the blind visibly moves off its closed stop.
+/// Only [`Timing::new`] builds one, so travel times are always positive and
+/// the slack fits inside them.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(try_from = "TimingFile")]
 pub struct Timing {
-    pub open_ms: u64,
-    pub close_ms: u64,
-    pub slack_ms: u64,
+    open_ms: u64,
+    close_ms: u64,
+    slack_ms: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct TimingFile {
+    open_ms: u64,
+    close_ms: u64,
+    slack_ms: u64,
+}
+
+impl Default for TimingFile {
+    fn default() -> Self {
+        Self { open_ms: 10_000, close_ms: 10_000, slack_ms: 0 }
+    }
+}
+
+impl TryFrom<TimingFile> for Timing {
+    type Error = Error;
+    fn try_from(t: TimingFile) -> Result<Self> {
+        Self::new(t.open_ms, t.close_ms, t.slack_ms)
+    }
 }
 
 impl Default for Timing {
@@ -101,16 +153,46 @@ impl Default for Timing {
 }
 
 impl Timing {
-    /// How long to drive from `from` to `to` (both 0–100).
-    pub fn travel(self, from: u8, to: u8) -> Duration {
-        let opening = to > from;
-        let full = if opening { self.open_ms } else { self.close_ms };
-        let visible = full.saturating_sub(self.slack_ms);
-        let mut ms = (visible * u64::from(from.abs_diff(to))).div_ceil(100);
-        if opening && from == 0 {
-            ms += self.slack_ms;
+    pub fn new(open_ms: u64, close_ms: u64, slack_ms: u64) -> Result<Self> {
+        if open_ms == 0 || close_ms == 0 {
+            bail!("open_ms and close_ms must be greater than 0");
         }
+        if slack_ms > open_ms.min(close_ms) {
+            bail!("slack_ms must not exceed open_ms or close_ms");
+        }
+        Ok(Self { open_ms, close_ms, slack_ms })
+    }
+
+    /// (full travel, visible travel) in the direction of `from` -> `to`.
+    fn spans(self, from: Percent, to: Percent) -> (u64, u64) {
+        let full = if to > from { self.open_ms } else { self.close_ms };
+        (full, full.saturating_sub(self.slack_ms).max(1))
+    }
+
+    /// Slack applies when opening off the closed stop.
+    fn slack(self, from: Percent, to: Percent) -> u64 {
+        if from == Percent::CLOSED && to > from {
+            self.slack_ms
+        } else {
+            0
+        }
+    }
+
+    /// How long to drive from `from` to `to`.
+    pub fn travel(self, from: Percent, to: Percent) -> Duration {
+        let (_, visible) = self.spans(from, to);
+        let ms = (visible * u64::from(from.get().abs_diff(to.get()))).div_ceil(100) + self.slack(from, to);
         Duration::from_millis(ms.max(1))
+    }
+
+    /// Where a blind driven from `from` toward `to` is after `elapsed`: the
+    /// inverse of [`Timing::travel`], stopping at `to`.
+    pub fn reached(self, from: Percent, to: Percent, elapsed: Duration) -> Percent {
+        let (_, visible) = self.spans(from, to);
+        let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX).saturating_sub(self.slack(from, to));
+        let distance = from.get().abs_diff(to.get());
+        let moved = u8::try_from(ms.saturating_mul(100) / visible).map_or(distance, |m| m.min(distance));
+        Percent::saturating(if to > from { from.get() + moved } else { from.get() - moved })
     }
 }
 
@@ -121,18 +203,6 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        if config.rts.gpio.gdo0 > 53 {
-            bail!("rts.gpio.gdo0 must be a BCM GPIO in 0..=53");
-        }
-        for (i, t) in config.positioning.blinds().iter().enumerate() {
-            let key = format!("positioning.l{}", i + 1);
-            if t.open_ms == 0 || t.close_ms == 0 {
-                bail!("{key}: open_ms and close_ms must be greater than 0");
-            }
-            if t.slack_ms > t.open_ms.min(t.close_ms) {
-                bail!("{key}: slack_ms must not exceed open_ms or close_ms");
-            }
-        }
         Ok(config)
     }
 }
@@ -155,9 +225,14 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))?;
-    // Persist the rename itself; some filesystems refuse to fsync a directory.
-    let _ = fs::File::open(dir).and_then(|d| d.sync_all());
-    Ok(())
+    // Persist the rename itself. Only "this filesystem can't fsync a
+    // directory" is tolerated: rolling codes rely on the rename surviving.
+    match fs::File::open(dir).and_then(|d| d.sync_all()) {
+        Err(e) if e.kind() != std::io::ErrorKind::Unsupported && e.raw_os_error() != Some(nix::libc::EINVAL) => {
+            Err(e).with_context(|| format!("syncing {}", dir.display()))
+        }
+        Ok(()) | Err(_) => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -166,11 +241,25 @@ mod tests {
 
     #[test]
     fn travel_time_is_proportional_with_slack_from_closed() {
-        let t = Timing { open_ms: 12_000, close_ms: 10_000, slack_ms: 2_000 };
-        assert_eq!(t.travel(100, 50), Duration::from_secs(4));
-        assert_eq!(t.travel(50, 100), Duration::from_secs(5));
-        assert_eq!(t.travel(0, 50), Duration::from_secs(7));
-        assert_eq!(t.travel(0, 100), Duration::from_secs(12));
+        let t = Timing::new(12_000, 10_000, 2_000).unwrap();
+        let p = |v: u8| Percent::try_from(v).unwrap();
+        assert_eq!(t.travel(p(100), p(50)), Duration::from_secs(4));
+        assert_eq!(t.travel(p(50), p(100)), Duration::from_secs(5));
+        assert_eq!(t.travel(p(0), p(50)), Duration::from_secs(7));
+        assert_eq!(t.travel(p(0), p(100)), Duration::from_secs(12));
+    }
+
+    #[test]
+    fn reached_inverts_travel_and_stops_at_the_target() {
+        let t = Timing::new(12_000, 10_000, 2_000).unwrap();
+        let p = |v: u8| Percent::try_from(v).unwrap();
+        assert_eq!(t.reached(p(100), p(0), Duration::from_secs(4)), p(50));
+        assert_eq!(t.reached(p(0), p(100), Duration::from_secs(1)), p(0)); // still in slack
+        assert_eq!(t.reached(p(0), p(100), Duration::from_secs(7)), p(50));
+        assert_eq!(t.reached(p(20), p(30), Duration::from_secs(60)), p(30));
+        for (from, to) in [(100, 37), (0, 81), (42, 43)] {
+            assert_eq!(t.reached(p(from), p(to), t.travel(p(from), p(to))), p(to));
+        }
     }
 
     #[test]
@@ -180,6 +269,8 @@ mod tests {
         fs::write(&path, "driver = \"rts\"\n[telis.gpio]\nup = 26\n[gpio]\nchip = \"x\"\n").unwrap();
         assert_eq!(Config::load(&path).unwrap().driver, Driver::Rts);
         fs::write(&path, "[positioning.l2]\nopen_ms = 1000\nslack_ms = 2000\n").unwrap();
+        assert!(Config::load(&path).is_err());
+        fs::write(&path, "[rts.gpio]\ngdo0 = 54\n").unwrap();
         assert!(Config::load(&path).is_err());
         assert_eq!(Config::load(&dir.path().join("missing")).unwrap(), Config::default());
     }
