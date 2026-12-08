@@ -137,6 +137,17 @@ Asynchronous serial OOK at 433.42 MHz with a 26 MHz crystal. The Pi generates th
 
 The radio is strobed to TX only while a wave plays and back to `SIDLE` afterwards.
 
+## Verifying Changes Without Hardware
+
+`mise run radio-diff [REF]` ([`scripts/radio-diff.py`](../scripts/radio-diff.py)) compares the working tree's radio output byte for byte with a hardware-proven git ref (default `v0.9.3`). It builds the ref in a temporary worktree (cached under `target/radio-diff/<sha>`), then runs each binary with `driver = "rts"` against:
+
+- a recording pigpiod on `127.0.0.1:8888` that answers every command with success, and
+- a plain file as the SPI device (off Linux, `open_spi` writes to a file instead of spidev),
+
+sends the same scripted presses (`up`, `down`, `stop`, `prog`, `prog_long`, group commands, and a timed `target` that ends in a `stop`) over HTTP, and diffs every pigpiod command including the full waveforms, every SPI byte, and the resulting `rts.json`. Both runs start from the same seeded `rts.json`, so frames must match exactly. It runs on macOS only: on Linux both binaries insist on a real spidev.
+
+What it cannot cover is pigpiod's DMA timing and the CC1101 itself, which the reference release has already driven on a Pi. SPI write boundaries are not visible in the file sink; `CC1101_INIT` keeps one entry per SPI transaction to make them easy to review.
+
 ## External References
 
 - PushStack Somfy RTS Protocol writeup: <https://pushstack.wordpress.com/somfy-rts-protocol/>

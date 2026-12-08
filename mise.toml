@@ -69,6 +69,10 @@ run = [
   "cargo zigbuild --release --target armv7-unknown-linux-gnueabihf.2.31",
 ]
 
+[tasks.radio-diff]
+description = "Byte-compare radio output (pigpiod, SPI, rolling codes) with a hardware-proven ref (default v0.9.3)"
+run = "python3 scripts/radio-diff.py"
+
 [tasks.release]
 description = "Create a new release"
 run = "cargo release"

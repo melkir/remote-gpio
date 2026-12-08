@@ -14,6 +14,7 @@ mise install          # rust, bun, zig, cargo-zigbuild, cargo-release
 mise run dev          # server + Vite dev server
 mise run check        # fmt, oxlint, tsc, clippy -D warnings, tests
 mise run cross-build  # armv7 release (needs `rustup target add armv7-unknown-linux-gnueabihf` once)
+mise run radio-diff   # macOS: byte-compare radio output with v0.9.3 (hardware-proven); run after touching rts.rs
 ```
 
 ## Layout (one file per concern; read the module doc comment first)
@@ -34,6 +35,7 @@ mise run cross-build  # armv7 release (needs `rustup target add armv7-unknown-li
 - **No new layers.** No traits for a single implementation, no per-transport DTOs, no event buses. New transports call `Blinds::handle`; new observable state goes into `Snapshot`.
 - **Lints are the contract.** `clippy::pedantic` + `-D warnings`; `unwrap`/`expect`/`panic`/`allow` attributes are denied outside tests (use `#[expect(..., reason = "...")]` if truly needed). Frontend: `strict` TS with `noUncheckedIndexedAccess`/`exactOptionalPropertyTypes`, oxlint config in `app/.oxlintrc.json`.
 - **pigpiod is loopback-only, hard.** `rts::PIGPIOD` is a constant (`127.0.0.1`/`::1`:8888) and install configures `pigpiod -l`. pigpiod is unauthenticated: any non-loopback access is a security bug.
+- **The radio output is pinned.** `mise run radio-diff [REF]` must report identical pigpiod commands, SPI bytes and rolling codes against the last hardware-proven release, unless a change to them is the point (then test on the Pi before releasing).
 - **RTS timings are fixed** (patent US7860481 B2, 1280 µs bit period; cross-checked with Pi-Somfy). The only frame-count knob is `Button::ProgLong` (20 frames, pair-listen). Don't add a frame-count config.
 - **Rolling codes are write-ahead.** `Codes::take` persists a block of 16 ahead before handing out a code, and a handed-out code is spent even if transmission fails (the motor may have heard it). A crash or failure may skip codes, never reuse one for another command.
 - **Persisted formats are contracts:** `rts.json`, `hap.json`, `positions.json`, and the HAP accessory aids/iids. Changing them breaks paired remotes or iPhones.

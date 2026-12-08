@@ -334,8 +334,11 @@ fn open_spi(path: &str) -> Result<Box<dyn Write + Send>> {
 }
 
 #[cfg(not(target_os = "linux"))]
+/// Off Linux there is no spidev: write the SPI bytes to a plain file, so the
+/// whole radio path can run against a recording pigpiod in tests.
 fn open_spi(path: &str) -> Result<Box<dyn Write + Send>> {
-    bail!("driver = \"rts\" needs Linux spidev ({path}); use driver = \"fake\" here")
+    let sink = std::fs::OpenOptions::new().append(true).open(path);
+    Ok(Box::new(sink.with_context(|| format!("opening {path} (an SPI sink file off Linux)"))?))
 }
 
 #[cfg(test)]
