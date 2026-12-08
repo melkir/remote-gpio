@@ -18,7 +18,7 @@ A 433.42 MHz tuned antenna on the CC1101 ANT pad is required for usable range.
 
 ## Configuration
 
-Settings live in `/etc/somfy/config.toml` (or `--config`). Edit it with `sudo`, then apply with `sudo somfy install`, which is idempotent: it writes a default config if none exists, sets up loopback-only pigpiod when `driver = "rts"`, refreshes the systemd unit, and restarts the service.
+Settings live in `/etc/somfy/config.toml` (or `--config`). Edit it with `sudo`, validate it with `somfy check`, then apply with `sudo somfy install`, which is idempotent: it writes a default config if none exists, sets up loopback-only pigpiod when `driver = "rts"`, refreshes the systemd unit, and restarts the service.
 
 ```toml
 driver = "rts"        # "rts" (default on the Pi) or "fake" (log frames, transmit nothing)
@@ -75,4 +75,4 @@ How a move is planned:
 - **Endpoint targets** (`0` or `100`) send `down` or `up` and rely on the motor's own limits.
 - **Interior targets** (`1`–`99`) send `up` or `down`, then `stop` after the proportional share of the travel time.
 - **`slack_ms`** (default `0`) is closed-end slack included in the full-travel times: it is subtracted from proportional travel, then added back only for upward moves that start from `0`.
-- **All four blinds** moving the same direction in one request start with a single `ALL` frame, then get individual `stop`s at each blind's own completion time.
+- **All four blinds** moving the same direction in one request start with a single `ALL` frame. If all four then reach interior targets together (within 0.5 s), one `ALL` `stop` halts them; otherwise each gets its own `stop` at its own completion time.

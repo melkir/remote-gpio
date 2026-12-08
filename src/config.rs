@@ -135,7 +135,8 @@ struct TimingFile {
 
 impl Default for TimingFile {
     fn default() -> Self {
-        Self { open_ms: 10_000, close_ms: 10_000, slack_ms: 0 }
+        let Timing { open_ms, close_ms, slack_ms } = Timing::default();
+        Self { open_ms, close_ms, slack_ms }
     }
 }
 
@@ -221,7 +222,16 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let tmp = path.with_extension("tmp");
-    let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(mode).open(&tmp)?;
+    // `O_NOFOLLOW`: root writes into directories the service user owns, so a
+    // planted `*.tmp` symlink must not redirect the write.
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(mode)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(&tmp)
+        .with_context(|| format!("creating {}", tmp.display()))?;
     file.write_all(bytes)?;
     file.sync_all()?;
     fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))?;
@@ -273,5 +283,15 @@ mod tests {
         fs::write(&path, "[rts.gpio]\ngdo0 = 54\n").unwrap();
         assert!(Config::load(&path).is_err());
         assert_eq!(Config::load(&dir.path().join("missing")).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn write_atomic_refuses_a_planted_temp_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        fs::write(&victim, "keep").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.path().join("state.tmp")).unwrap();
+        assert!(write_atomic(&dir.path().join("state.json"), b"evil", 0o600).is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
     }
 }

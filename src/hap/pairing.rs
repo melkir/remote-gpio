@@ -252,7 +252,7 @@ fn setup_m3(session: &mut Setup, tlv_in: &Tlv, srp: &Srp, state: &mut HapState) 
         return Err((4, Fail::Authentication));
     };
     let Some((m2, key)) = srp.verify(a, m1) else {
-        state.setup_failed_attempts += 1;
+        state.setup_failed_attempts = state.setup_failed_attempts.saturating_add(1);
         tracing::warn!(failures = state.setup_failed_attempts, "pair-setup: wrong setup code");
         let locked = state.setup_failed_attempts >= MAX_SETUP_FAILURES;
         return Err((4, if locked { Fail::MaxTries } else { Fail::Authentication }));

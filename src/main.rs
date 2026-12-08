@@ -38,7 +38,7 @@ enum Command {
     Serve,
     /// Apply the config: write the systemd unit, set up pigpiod for RTS, (re)start
     Install {
-        /// Service user (defaults to $SUDO_USER)
+        /// Service user (defaults to the installed unit's, then $SUDO_USER)
         #[arg(long)]
         user: Option<String>,
     },
@@ -53,6 +53,8 @@ enum Command {
         #[command(subcommand)]
         command: ops::Remote,
     },
+    /// Check that the config loads, then exit
+    Check,
     /// Show the HomeKit setup code and QR
     Homekit {
         /// Generate a new identity, dropping all pairings
@@ -83,6 +85,10 @@ async fn main() -> Result<()> {
         Command::Upgrade { nightly } => ops::upgrade(&cli.config, nightly).await,
         Command::Remote { command } => ops::remote(command).await,
         Command::Homekit { reset } => ops::homekit(&config, reset),
+        Command::Check => {
+            println!("somfy {}: {} is valid", env!("CARGO_PKG_VERSION"), cli.config.display());
+            Ok(())
+        }
     }
 }
 
@@ -102,11 +108,13 @@ async fn serve(config: Config) -> Result<()> {
             // A timed move's final `stop` lives in memory; let it go out
             // (a second signal skips the wait).
             tracing::info!("{signal}: finishing timed moves");
-            tokio::select! {
-                done = blinds.finish_moves(Duration::from_secs(60)) => {
-                    if !done { tracing::warn!("timed moves still running; exiting without their stop"); }
-                }
-                _ = shutdown_signal() => {}
+            let done = tokio::select! {
+                done = blinds.finish_moves(Duration::from_secs(60)) => done,
+                _ = shutdown_signal() => false,
+            };
+            if !done {
+                tracing::warn!("exiting with timed moves unfinished; recording them at their end stops");
+                blinds.abandon_moves().await;
             }
             Ok(())
         }

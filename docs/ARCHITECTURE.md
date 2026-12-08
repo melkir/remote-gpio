@@ -86,7 +86,7 @@ Example: `{"command":"target","channel":"L2","value":50}`, or from the CLI `somf
 - **Serialization.** A `tokio::sync::Mutex` is held for the whole of every press, move, and timed-move completion, so commands never interleave. Radio I/O runs in `spawn_blocking`.
 - **State.** One `watch::Sender<Snapshot>` holds `selected: Channel` and `[Position { current, target }; 4]`. SSE/WS derive selection changes from it; each HAP connection diffs snapshots for events. Motion state (opening / closing / stopped) is derived from `target` vs `current`, never stored.
 - **Selection** is UI state only: it is not persisted and starts at `L1`.
-- **Positions** are estimates; there are no sensors. `up` sets 100, `down` sets 0, `stop` freezes the current estimate, interpolated along any timed move in flight. `target` drives up or down from that estimate, then sends `stop` after the proportional travel time from [timed positioning](HARDWARE.md#timed-positioning); each blind's timer starts as soon as its own frame is sent, and a lost `stop` settles the blind at the end it was heading for. Endpoint targets (0/100) send no `stop`. When all four blinds head the same way, one `ALL` frame starts them.
+- **Positions** are estimates; there are no sensors. Every movement is a timed move from the current estimate: `up` and `down` run toward 100 / 0 for the full remaining travel time, and `target` runs toward its value, then sends `stop` after the proportional travel time from [timed positioning](HARDWARE.md#timed-positioning). `stop` freezes the estimate, interpolated along the move in flight. Each blind's move starts from where it is when its own frame has gone out, and a lost `stop` settles the blind at the end it was heading for. Endpoint targets (0/100) send no `stop`. When all four blinds head the same way, one `ALL` frame starts them, and when all four reach interior targets together, one `ALL` `stop` halts them. (`stop` is never sent to a blind at rest: RTS motors treat that as "go to my position".)
 - **Timed moves** are tasks in a `JoinSet`, with a per-blind `AbortHandle`. An `up` / `down` / `stop` press on a blind cancels its timed move; a new target replaces it.
 - **Persistence.** Whenever a `current` value changes, `positions.json` is rewritten. `prog` / `prog_long` do not touch positions.
 
@@ -107,7 +107,7 @@ sequenceDiagram
   B->>B: save positions.json
 ```
 
-On SIGINT/SIGTERM, `serve` waits up to 60 s for timed moves so their final `stop` goes out and the result is saved; a second signal exits immediately. A crash or power loss mid-move is not covered: the blind runs to its limit and the saved position keeps the pre-move value.
+On SIGINT/SIGTERM, `serve` stops accepting commands other than `stop` and waits up to 60 s for timed moves so their final `stop` goes out and the result is saved; a second signal exits immediately. Moves still running when it exits are recorded at the end stop they were heading for, since the motor runs on without its `stop`. A crash or power loss mid-move is not covered: the blind runs to its limit and the saved position keeps its last estimate.
 
 ## Persistence
 
@@ -126,7 +126,8 @@ Persisted positions are never replayed to the radio on startup.
 The release artifact is one binary with the PWA embedded and git SHA / build date in `--version`. Operator commands:
 
 - `somfy install [--user]` (root, idempotent): writes a default config if missing; when `driver = "rts"`, installs pigpio if needed and configures it loopback-only (`pigpiod -l`); renders `/etc/systemd/system/somfy.service` (service user: `--user`, else the installed unit's `User=`, else `$SUDO_USER`); chowns the state directory to the service user; enables and restarts the service. Re-run it after editing `/etc/somfy/config.toml`.
-- `somfy upgrade [--nightly]` (root): downloads the latest release, verifies it against `SHA256SUMS`, smoke-runs `--version`, renames it over `/usr/local/bin/somfy`, then runs the new binary's `install` (so its own unit template applies), which restarts. There is no rollback.
+- `somfy check`: loads the config and exits non-zero if it is invalid.
+- `somfy upgrade [--nightly]` (root): downloads the latest release, verifies it against `SHA256SUMS`, runs its `check` against the current config, renames it over `/usr/local/bin/somfy`, then runs the new binary's `install` (so its own unit template applies), which restarts. There is no rollback.
 - `somfy homekit [--reset]`: see [HAP.md](HAP.md#pairing).
 
 Restarts and logs go through `systemctl` / `journalctl -u somfy` directly. The unit (`assets/somfy.service.tmpl`) runs as the service user with `ProtectSystem=strict`, no capabilities, and `DevicePolicy=closed` allowing only the configured SPI device; GPIO is driven by pigpiod, not by `somfy`.

@@ -3,6 +3,7 @@
 
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
+use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -34,6 +35,13 @@ fn require_root() -> Result<()> {
         bail!("must be run as root (use sudo)");
     }
     Ok(())
+}
+
+/// `chown` that changes a symlink itself rather than its target: the state
+/// directory belongs to the service user, who could plant a link to a root file.
+fn chown_nofollow(path: &Path, uid: nix::unistd::Uid, gid: nix::unistd::Gid) -> Result<()> {
+    std::os::unix::fs::lchown(path, Some(uid.as_raw()), Some(gid.as_raw()))
+        .with_context(|| format!("chown {}", path.display()))
 }
 
 /// Write `contents` unless the file already holds them; reports whether it wrote.
@@ -87,8 +95,7 @@ pub fn install(config_path: &Path, config: &Config, user: Option<String>) -> Res
     fs::create_dir_all(state)?;
     fs::set_permissions(state, fs::Permissions::from_mode(0o700))?;
     for path in std::iter::once(state.to_path_buf()).chain(fs::read_dir(state)?.filter_map(|e| Some(e.ok()?.path()))) {
-        nix::unistd::chown(&path, Some(account.uid), Some(account.gid))
-            .with_context(|| format!("chown {}", path.display()))?;
+        chown_nofollow(&path, account.uid, account.gid)?;
     }
     run("systemctl", &["enable", "somfy"])?;
     run("systemctl", &["restart", "somfy"])?;
@@ -156,10 +163,12 @@ pub async fn upgrade(config_path: &Path, nightly: bool) -> Result<()> {
 
     let staged = Path::new("/usr/local/bin/.somfy.download");
     config::write_atomic(staged, &binary, 0o755)?;
-    let smoke = Command::new(staged).arg("--version").output()?;
+    // The new binary must run and accept the current config before it replaces the old one.
+    let smoke =
+        Command::new(staged).args([OsStr::new("--config"), config_path.as_os_str(), OsStr::new("check")]).output()?;
     if !smoke.status.success() {
         let _ = fs::remove_file(staged);
-        bail!("downloaded binary does not run: {}", String::from_utf8_lossy(&smoke.stderr).trim());
+        bail!("downloaded binary rejects this host or config: {}", String::from_utf8_lossy(&smoke.stderr).trim());
     }
     fs::rename(staged, BIN)?;
     let config = config_path.to_str().context("config path is not UTF-8")?;
@@ -190,7 +199,7 @@ pub fn homekit(config: &Config, reset: bool) -> Result<()> {
     if let Some(dir) = path.parent().and_then(|d| fs::metadata(d).ok()) {
         use std::os::unix::fs::MetadataExt;
         if nix::unistd::Uid::current().is_root() {
-            nix::unistd::chown(&path, Some(dir.uid().into()), Some(dir.gid().into()))?;
+            chown_nofollow(&path, dir.uid().into(), dir.gid().into())?;
         }
     }
     if !config.homekit {

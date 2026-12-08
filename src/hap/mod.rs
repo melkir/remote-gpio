@@ -3,6 +3,10 @@
 //! The accessory database below is part of the pairing contract: changing an
 //! aid or iid makes paired iPhones see different accessories.
 
+// Everything here parses bytes from the network: arithmetic and indexing must
+// not be able to panic (release builds abort on panic).
+#![deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+
 mod pairing;
 mod server;
 pub mod state;
@@ -120,7 +124,7 @@ impl Char {
     /// `None` for write-only characteristics.
     fn value(self, accessory: Accessory, snapshot: &Snapshot) -> Option<Val> {
         let text = |s: &str| Some(Val::Text(s.to_owned()));
-        let position = |b: Blind| snapshot.blinds[b.index()];
+        let position = |b: Blind| snapshot.blind(b);
         match (self, accessory) {
             (Self::Identify, _)
             | (Self::CurrentPosition | Self::TargetPosition | Self::PositionState, Accessory::Bridge) => None,
@@ -171,6 +175,7 @@ impl Val {
 /// HAP status codes used in characteristic responses.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Status {
+    CommunicationFailure = -70402,
     ReadOnly = -70404,
     WriteOnly = -70405,
     NoNotification = -70406,
@@ -232,58 +237,69 @@ struct Write {
 }
 
 /// `PUT /characteristics`: event subscriptions and target-position writes.
+/// An entry may carry both `ev` and `value`; each part is applied on its own.
 /// Returns `None` for 204 (all succeeded), else the 207 body.
-async fn write(
-    writes: Vec<Value>,
-    subscriptions: &mut HashSet<(u64, u64)>,
-    blinds: &Arc<Blinds>,
-) -> anyhow::Result<Option<Value>> {
+async fn write(writes: Vec<Value>, subscriptions: &mut HashSet<(u64, u64)>, blinds: &Arc<Blinds>) -> Option<Value> {
     let mut targets = Vec::new();
-    let statuses: Vec<(u64, u64, Option<Status>)> = writes
+    let mut statuses: Vec<(u64, u64, Option<Status>)> = writes
         .into_iter()
         .map(|entry| {
             let id = |key: &str| entry.get(key).and_then(Value::as_u64).unwrap_or(0);
+            let (aid, iid) = (id("aid"), id("iid"));
             // A malformed entry fails alone, in its own slot of the 207 reply.
-            let Ok(w) = serde_json::from_value::<Write>(entry.clone()) else {
-                return (id("aid"), id("iid"), Some(Status::InvalidValue));
+            let Ok(Write { aid: Some(_), iid: Some(_), value, ev }) = serde_json::from_value(entry) else {
+                return (aid, iid, Some(Status::InvalidValue));
             };
-            let Some((aid, iid)) = w.aid.zip(w.iid) else { return (id("aid"), id("iid"), Some(Status::InvalidValue)) };
-            let status = match (Accessory::resolve(aid, iid), w.ev) {
-                (None, _) => Some(Status::NotFound),
-                (Some((_, c)), Some(_)) if !c.evented() => Some(Status::NoNotification),
-                (Some(_), Some(true)) => {
+            let Some((accessory, characteristic)) = Accessory::resolve(aid, iid) else {
+                return (aid, iid, Some(Status::NotFound));
+            };
+            let subscribed = ev.map(|on| {
+                if !characteristic.evented() {
+                    return Err(Status::NoNotification);
+                }
+                if on {
                     subscriptions.insert((aid, iid));
-                    None
-                }
-                (Some(_), Some(false)) => {
+                } else {
                     subscriptions.remove(&(aid, iid));
-                    None
                 }
-                (Some((_, Char::Identify)), None) => None,
-                (Some((Accessory::Blind(blind), Char::TargetPosition)), None) => {
-                    let value = w.value.as_ref().and_then(Value::as_u64);
-                    match value.and_then(|v| u8::try_from(v).ok()).and_then(|v| v.try_into().ok()) {
-                        Some(percent) => {
-                            targets.push((blind, percent));
-                            None
-                        }
-                        None => Some(Status::InvalidValue),
-                    }
+                Ok(())
+            });
+            let written = value.map(|value| match (accessory, characteristic) {
+                (Accessory::Blind(blind), Char::TargetPosition) => {
+                    let percent = value.as_u64().and_then(|v| u8::try_from(v).ok()).and_then(|v| v.try_into().ok());
+                    let percent = percent.ok_or(Status::InvalidValue)?;
+                    targets.push((blind, percent));
+                    Ok(())
                 }
-                (Some(_), None) => Some(Status::ReadOnly),
+                (_, Char::Identify) => Ok(()),
+                _ => Err(Status::ReadOnly),
+            });
+            let status = match (subscribed, written) {
+                (None, None) => Some(Status::InvalidValue),
+                (a, b) => a.and_then(Result::err).or_else(|| b.and_then(Result::err)),
             };
             (aid, iid, status)
         })
         .collect();
-    blinds.move_to(&targets).await?;
+    if !targets.is_empty() {
+        if let Err(e) = blinds.move_to(&targets).await {
+            tracing::warn!("HomeKit target write failed: {e:#}");
+            let failed: HashSet<u64> = targets.iter().map(|&(b, _)| Accessory::Blind(b).aid()).collect();
+            for (aid, iid, status) in &mut statuses {
+                if failed.contains(aid) && *iid == Char::TargetPosition.iid() && status.is_none() {
+                    *status = Some(Status::CommunicationFailure);
+                }
+            }
+        }
+    }
     if statuses.iter().all(|(_, _, s)| s.is_none()) {
-        return Ok(None);
+        return None;
     }
     let entries: Vec<Value> = statuses
         .into_iter()
         .map(|(aid, iid, s)| json!({ "aid": aid, "iid": iid, "status": s.map_or(0, |s| s as i32) }))
         .collect();
-    Ok(Some(json!({ "characteristics": entries })))
+    Some(json!({ "characteristics": entries }))
 }
 
 /// Characteristic events a subscriber should hear about between two snapshots.
@@ -353,10 +369,22 @@ mod tests {
         let writes =
             vec![json!({ "aid": 2, "iid": 9, "ev": "yes" }), json!({ "aid": 3, "iid": 9, "ev": true }), json!(7)];
         let mut subs = HashSet::new();
-        let body = write(writes, &mut subs, &blinds).await.unwrap().unwrap();
+        let body = write(writes, &mut subs, &blinds).await.unwrap();
         let statuses: Vec<_> =
             body["characteristics"].as_array().unwrap().iter().map(|c| c["status"].clone()).collect();
         assert_eq!(statuses, [json!(-70410), json!(0), json!(-70410)]);
         assert_eq!(subs, HashSet::from([(3, 9)]));
+    }
+
+    #[tokio::test]
+    async fn a_write_with_both_ev_and_value_applies_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let radio = crate::rts::Transmitter::open_fake(dir.path().join("rts.json")).unwrap();
+        let blinds = Blinds::new(radio, [crate::config::Timing::default(); 4], dir.path().join("p.json"));
+        let mut subs = HashSet::new();
+        let writes = vec![json!({ "aid": 3, "iid": 10, "value": 40, "ev": true })];
+        assert_eq!(write(writes, &mut subs, &blinds).await, None);
+        assert_eq!(subs, HashSet::from([(3, 10)]));
+        assert_eq!(blinds.snapshot().blinds[1].target.get(), 40);
     }
 }

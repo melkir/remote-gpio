@@ -68,7 +68,9 @@ impl HapState {
         Self {
             device_id: id.map(|b| format!("{b:02X}")).join(":"),
             setup_code: format!("{:03}-{:02}-{:03}", code / 100_000, code / 1_000 % 100, code % 1_000),
-            setup_id: (0..4).map(|_| char::from(alphabet[rng.random_range(0..alphabet.len())])).collect(),
+            setup_id: (0..4)
+                .filter_map(|_| alphabet.get(rng.random_range(0..alphabet.len())).copied().map(char::from))
+                .collect(),
             config_number: 1,
             state_number: 1,
             ltsk,
@@ -107,7 +109,7 @@ impl HapState {
         let mut payload = (CATEGORY << 31) | (IP_TRANSPORT << 27) | code;
         let mut base36 = [b'0'; 9];
         for slot in base36.iter_mut().rev() {
-            *slot = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"[(payload % 36) as usize];
+            *slot = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".get((payload % 36) as usize).copied().unwrap_or(b'0');
             payload /= 36;
         }
         format!("X-HM://{}{}", String::from_utf8_lossy(&base36), self.setup_id)
@@ -136,7 +138,7 @@ pub fn advertise(state: &HapState) -> Result<mdns_sd::ServiceDaemon> {
         ("s#", state.state_number.to_string()),
         ("sf", if state.paired() { "0" } else { "1" }.into()),
         ("ci", CATEGORY.to_string()),
-        ("sh", base64::engine::general_purpose::STANDARD.encode(&digest[..4])),
+        ("sh", base64::engine::general_purpose::STANDARD.encode(digest.first_chunk::<4>().unwrap_or(&[0; 4]))),
     ])
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v))

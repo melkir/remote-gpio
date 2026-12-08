@@ -175,7 +175,7 @@ impl Conn {
                     if n == 0 {
                         return Ok(());
                     }
-                    self.ingest(&buf[..n])?;
+                    self.ingest(buf.get(..n).context("read past buffer")?)?;
                     while let Some(request) = self.next_request()? {
                         tracing::debug!(method = request.method, path = request.path, "HAP request");
                         match self.handle(hap, request, &seen).await? {
@@ -256,12 +256,8 @@ impl Conn {
                     return Ok(Reply::Send(response("400 Bad Request", "text/plain", b"")));
                 };
                 match super::write(characteristics, &mut self.subscriptions, &hap.blinds).await {
-                    Ok(None) => response("204 No Content", "application/hap+json", b""),
-                    Ok(Some(body)) => response("207 Multi-Status", "application/hap+json", body.to_string().as_bytes()),
-                    Err(e) => {
-                        tracing::warn!("HomeKit write failed: {e:#}");
-                        response("400 Bad Request", "text/plain", b"")
-                    }
+                    None => response("204 No Content", "application/hap+json", b""),
+                    Some(body) => response("207 Multi-Status", "application/hap+json", body.to_string().as_bytes()),
                 }
             }
             (method, path) => {
@@ -297,11 +293,13 @@ impl Conn {
             if len > FRAME {
                 bail!("encrypted frame of {len} bytes");
             }
-            let Some(frame) = self.sealed.get(2..2 + len + 16) else { break };
+            // `len <= FRAME`, so this cannot overflow: 2-byte length + body + 16-byte tag.
+            let end = len.saturating_add(18);
+            let Some(frame) = self.sealed.get(2..end) else { break };
             let plain = open(&session.read_key, &nonce(session.reads), &[lo, hi], frame).context("decrypting frame")?;
-            session.reads += 1;
+            session.reads = session.reads.checked_add(1).context("nonce space exhausted")?;
             self.plain.extend_from_slice(&plain);
-            self.sealed.drain(..2 + len + 16);
+            self.sealed.drain(..end);
         }
         Ok(())
     }
@@ -321,18 +319,15 @@ impl Conn {
             .find(|h| h.name.eq_ignore_ascii_case("content-length"))
             .map_or(Some(0), |h| std::str::from_utf8(h.value).ok().and_then(|v| v.trim().parse::<usize>().ok()))
             .context("invalid Content-Length")?;
-        if head + length > MAX_REQUEST {
-            bail!("request too large");
-        }
-        if self.plain.len() < head + length {
-            return Ok(None);
-        }
+        // Checked: a hostile Content-Length must not wrap past the cap.
+        let end = head.checked_add(length).filter(|&end| end <= MAX_REQUEST).context("request too large")?;
+        let Some(body) = self.plain.get(head..end) else { return Ok(None) };
         let request = Request {
             method: parsed.method.unwrap_or_default().to_owned(),
             path: parsed.path.unwrap_or_default().to_owned(),
-            body: self.plain[head..head + length].to_vec(),
+            body: body.to_vec(),
         };
-        self.plain.drain(..head + length);
+        self.plain.drain(..end);
         Ok(Some(request))
     }
 
@@ -340,12 +335,13 @@ impl Conn {
         let bytes = match &mut self.session {
             None => message,
             Some(session) => {
-                let mut out = Vec::with_capacity(message.len() + 18 * message.len().div_ceil(FRAME));
+                let mut out =
+                    Vec::with_capacity(message.len().saturating_add(message.len().div_ceil(FRAME).saturating_mul(18)));
                 for chunk in message.chunks(FRAME) {
                     let aad = (chunk.len() as u16).to_le_bytes();
                     out.extend_from_slice(&aad);
                     out.extend(seal(&session.write_key, &nonce(session.writes), &aad, chunk.to_vec()));
-                    session.writes += 1;
+                    session.writes = session.writes.checked_add(1).context("nonce space exhausted")?;
                 }
                 out
             }
@@ -406,5 +402,23 @@ mod tests {
         assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
         let reply = exchange(b"GET /characteristics?id=2.9 HTTP/1.1\r\n\r\n").await;
         assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
+    }
+
+    /// A `Content-Length` near `usize::MAX` used to wrap past the size cap and
+    /// panic on the body slice, before any authentication.
+    #[tokio::test]
+    async fn a_huge_content_length_closes_the_connection_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let radio = Transmitter::open_fake(dir.path().join("rts.json")).unwrap();
+        let blinds = Blinds::new(radio, [Timing::default(); 4], dir.path().join("positions.json"));
+        let hap = Hap { state: Mutex::new(HapState::generate()), path: dir.path().join("hap.json"), blinds };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let conn = Conn::new(listener.accept().await.unwrap().0);
+        let server = tokio::spawn(async move { conn.run(&hap).await });
+        let request = format!("POST /pair-setup HTTP/1.1\r\nContent-Length: {}\r\n\r\nx", usize::MAX);
+        client.write_all(request.as_bytes()).await.unwrap();
+        let error = server.await.expect("connection task must not panic").unwrap_err();
+        assert!(error.to_string().contains("request too large"), "{error:#}");
     }
 }
