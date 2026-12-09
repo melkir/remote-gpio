@@ -75,6 +75,10 @@ async fn main() -> Result<()> {
         .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
         .init();
     // reqwest needs an explicit rustls provider; `ring` cross-compiles cleanly.
+    #[expect(
+        deprecated,
+        reason = "deprecated only for lacking post-quantum key exchange; aws-lc-rs needs a C toolchain"
+    )]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let cli = Cli::parse();
