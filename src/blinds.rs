@@ -65,6 +65,7 @@ const STOP_BATCH: Duration = Duration::from_millis(500);
 
 /// A timed move in flight, with what it takes to estimate where it has got to.
 struct Running {
+    source: Channel,
     task: AbortHandle,
     travel: Move,
     started: Instant,
@@ -72,6 +73,7 @@ struct Running {
 }
 
 struct Moves {
+    timed_stop: [Option<Instant>; 4],
     running: [Option<Running>; 4],
     /// Timer tasks. `None` once shutdown has taken them to drain: from then
     /// on only `stop` is accepted, so no new timer can escape the drain.
@@ -80,7 +82,7 @@ struct Moves {
 
 impl Default for Moves {
     fn default() -> Self {
-        Self { running: Default::default(), tasks: Some(JoinSet::new()) }
+        Self { timed_stop: [None; 4], running: Default::default(), tasks: Some(JoinSet::new()) }
     }
 }
 
@@ -159,7 +161,17 @@ impl Blinds {
     /// Send one button press and fold it into the position estimate: `up` and
     /// `down` become timed moves toward the end stop, `stop` freezes the estimate.
     async fn press(self: &Arc<Self>, channel: Channel, button: Button) -> Result<()> {
+        let requested = Instant::now();
         let mut moves = self.moves.lock().await;
+        // A second Stop immediately after a timed stop can recall the motor's
+        // "my" preset. Coalesce only when every addressed blind just stopped.
+        if button == Button::Stop
+            && channel.blinds().iter().all(|b| {
+                moves.timed_stop[b.index()].is_some_and(|at| requested.saturating_duration_since(at) < STOP_BATCH)
+            })
+        {
+            return Ok(());
+        }
         let direction = match button {
             Button::Up => Some(Direction::Up),
             Button::Down => Some(Direction::Down),
@@ -175,7 +187,7 @@ impl Blinds {
         self.send(channel, button).await?;
         if let Some(direction) = direction {
             for &blind in channel.blinds() {
-                self.start(&mut moves, blind, direction.end(), direction)?;
+                self.start(&mut moves, blind, direction.end(), direction, channel)?;
             }
             return Ok(());
         }
@@ -226,13 +238,13 @@ impl Blinds {
             [(_, _, first), ..] if plan.len() == 4 && plan.iter().all(|p| p.2 == *first) => {
                 self.send(Channel::All, first.button()).await?;
                 for (blind, to, direction) in plan {
-                    self.start(&mut moves, blind, to, direction)?;
+                    self.start(&mut moves, blind, to, direction, Channel::All)?;
                 }
             }
             _ => {
                 for (blind, to, direction) in plan {
                     self.send(blind.channel(), direction.button()).await?;
-                    self.start(&mut moves, blind, to, direction)?;
+                    self.start(&mut moves, blind, to, direction, blind.channel())?;
                 }
             }
         }
@@ -241,7 +253,15 @@ impl Blinds {
 
     /// Record a move whose frame just went out and schedule its end. The blind
     /// may already have crossed a nearby target during transmission.
-    fn start(self: &Arc<Self>, moves: &mut Moves, blind: Blind, to: Percent, direction: Direction) -> Result<()> {
+    fn start(
+        self: &Arc<Self>,
+        moves: &mut Moves,
+        blind: Blind,
+        to: Percent,
+        direction: Direction,
+        source: Channel,
+    ) -> Result<()> {
+        moves.timed_stop[blind.index()] = None;
         let from = self.estimate(moves, blind);
         let to = match direction {
             Direction::Up => from.max(to),
@@ -264,7 +284,7 @@ impl Blinds {
             this.finish_move(blind).await;
         });
         let (started, travel) = (Instant::now(), Move { from, to, direction });
-        moves.running[blind.index()] = Some(Running { task, travel, started, deadline: started + delay });
+        moves.running[blind.index()] = Some(Running { source, task, travel, started, deadline: started + delay });
         Ok(())
     }
 
@@ -277,9 +297,12 @@ impl Blinds {
         let interior = |m: &Move| m.to != m.direction.end();
         if interior(&done.travel) {
             let soon = Instant::now() + STOP_BATCH;
-            let together = moves.running.iter().enumerate().all(|(i, r)| {
-                i == blind.index() || r.as_ref().is_some_and(|r| r.deadline <= soon && interior(&r.travel))
-            });
+            let together = done.source == Channel::All
+                && moves.running.iter().enumerate().all(|(i, r)| {
+                    i == blind.index()
+                        || r.as_ref()
+                            .is_some_and(|r| r.source == Channel::All && r.deadline <= soon && interior(&r.travel))
+                });
             if together {
                 ending.extend(Blind::EVERY.into_iter().filter_map(|b| Some((b, moves.cancel(b)?))));
             }
@@ -289,6 +312,10 @@ impl Blinds {
                 tracing::warn!("failed to stop {channel}: {e:#}");
                 for (_, m) in &mut ending {
                     m.to = m.direction.end();
+                }
+            } else {
+                for (b, _) in &ending {
+                    moves.timed_stop[b.index()] = Some(Instant::now());
                 }
             }
         }
@@ -499,7 +526,7 @@ mod tests {
             assert_eq!(b.estimate(&moves, Blind::B1), p(52));
             b.send(Channel::L1, Button::Down).await.unwrap();
             tokio::time::advance(Duration::from_millis(200)).await;
-            b.start(&mut moves, Blind::B1, p(target_at_send), Direction::Down).unwrap();
+            b.start(&mut moves, Blind::B1, p(target_at_send), Direction::Down, Channel::L1).unwrap();
             drop(moves);
             assert!(b.finish_moves(Duration::from_millis(50)).await);
             assert_eq!(b.next_code(Channel::L1), 4); // down, down, stop
@@ -587,5 +614,32 @@ mod tests {
         assert!(!b.finish_moves(Duration::from_secs(1)).await);
         b.abandon_moves().await;
         assert_eq!(b.snapshot().blinds[3], Position::at(p(0)));
+    }
+    #[tokio::test(start_paused = true)]
+    async fn separate_remotes_keep_their_own_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = blinds(&dir);
+        for blind in Blind::EVERY {
+            b.handle(target(50, blind.channel())).await.unwrap();
+        }
+        assert!(b.finish_moves(Duration::from_secs(20)).await);
+        assert_eq!(b.next_code(Channel::All), 1);
+        for blind in Blind::EVERY {
+            assert_eq!(b.next_code(blind.channel()), 3);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn duplicate_stop_is_coalesced_but_later_my_press_is_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = blinds(&dir);
+        b.handle(target(50, Channel::L1)).await.unwrap();
+        assert!(b.finish_moves(Duration::from_secs(20)).await);
+        let stop = Request::Stop { channel: Some(Channel::L1) };
+        b.handle(stop).await.unwrap();
+        assert_eq!(b.next_code(Channel::L1), 3);
+        tokio::time::advance(STOP_BATCH).await;
+        b.handle(stop).await.unwrap();
+        assert_eq!(b.next_code(Channel::L1), 4);
     }
 }
