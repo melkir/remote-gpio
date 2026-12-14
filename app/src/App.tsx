@@ -34,6 +34,7 @@ function useCommands() {
   useEffect(() => () => clearTimeout(timerRef.current), []);
 
   async function submit(request: Request) {
+    setFailure(null);
     setPending((count) => count + 1);
     const error = await send(request);
     setPending((count) => count - 1);
@@ -41,41 +42,31 @@ function useCommands() {
       clearTimeout(timerRef.current);
       const action = [request.command, request.channel].filter(Boolean).join(' ');
       setFailure(`${error} · ${action}`);
-      timerRef.current = setTimeout(() => setFailure(null), 5000);
+      timerRef.current = setTimeout(() => setFailure(null), 2000);
     }
   }
 
   return { submit, pending, failure };
 }
 
+function commandStatus(connection: Connection, pending: number, failure: string | null) {
+  if (connection === 'closed') return STATUS.closed;
+  if (failure) return { ...STATUS.closed, label: failure };
+  if (pending) return { ...STATUS.connecting, label: 'Sending command' };
+  return STATUS[connection];
+}
+
 export function App() {
   const { selection, connection } = useSelectionEvents();
   const { submit, pending, failure } = useCommands();
-  const status = STATUS[connection];
-  const connectionText = connection === 'connecting' && selection ? 'Reconnecting…' : status.label;
+  const status = commandStatus(connection, pending, failure);
   const lit = (channel: Channel) => selection === channel || selection === 'ALL';
 
   return (
     <div className="flex min-h-screen flex-col items-center justify-evenly gap-4 pt-4">
       {/* Live regions announce text changes, not attribute changes. */}
       <div role="status" className={cn('absolute top-0 h-4 w-72 rounded-b-full', status.className)}>
-        <span className="absolute top-5 w-full text-center text-sm font-medium">
-          {pending > 0 ? (
-            'Sending…'
-          ) : connection !== 'open' ? (
-            connectionText
-          ) : (
-            <span className="sr-only">{status.label}</span>
-          )}
-        </span>
-      </div>
-
-      <div role="alert" className="pointer-events-none fixed inset-x-0 bottom-4 z-10 text-center">
-        {failure && (
-          <span className="rounded-full bg-foreground px-4 py-2 text-sm text-background">
-            {failure}
-          </span>
-        )}
+        <span className="sr-only">{status.label}</span>
       </div>
 
       {ACTIONS.map(({ command, label, icon, size }) => (
