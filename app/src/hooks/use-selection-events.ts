@@ -23,6 +23,7 @@ export function useSelectionEvents() {
     let events: EventSource;
     let retry: ReturnType<typeof setTimeout> | undefined;
     function connect() {
+      setConnection('connecting');
       events = new EventSource('/events');
       events.addEventListener('open', () => setConnection('open'));
       events.addEventListener('selection', (event: MessageEvent<string>) => {

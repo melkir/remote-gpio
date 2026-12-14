@@ -10,6 +10,7 @@ test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => {
     class Events extends EventTarget {
       static CLOSED = 2;
+      static first = true;
       readyState = 0;
       constructor() {
         super();
@@ -22,7 +23,8 @@ test.beforeEach(async ({ page }) => {
           this.readyState = Events.CLOSED;
           this.dispatchEvent(new Event('error'));
         });
-        queueMicrotask(() => this.dispatchEvent(new Event('open')));
+        if (Events.first) queueMicrotask(() => this.dispatchEvent(new Event('open')));
+        Events.first = false;
       }
       close() {}
     }
@@ -158,6 +160,9 @@ test('closed stream stays red, announces failures and retries automatically', as
   await expect(status).toContainText('Disconnected');
   await expect(status).toHaveClass(/bg-red-900/);
   await page.clock.fastForward(8000);
+  await expect(status).toHaveClass(/bg-loading/);
+  await expect(status).toContainText('Connecting to blinds');
+  await page.evaluate(() => window.dispatchEvent(new Event('test-open')));
   await expect(status).toHaveClass(/bg-green-900/);
   await select(page, 'L3');
   await expect(page.getByRole('button', { name: 'Select L3' })).toHaveAttribute(
