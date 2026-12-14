@@ -109,7 +109,10 @@ test('long press selects all without a trailing cycle', async ({ page }) => {
   await cycle.click();
   await expect
     .poll(() => commands)
-    .toEqual([{ command: 'select', channel: 'ALL' }, { command: 'select' }]);
+    .toEqual([
+      { command: 'select', channel: 'ALL' },
+      { command: 'select', channel: 'L1' },
+    ]);
 });
 
 test('an expired session reloads once and explains a repeated challenge', async ({ page }) => {
@@ -123,14 +126,42 @@ test('an expired session reloads once and explains a repeated challenge', async 
   await expect(page.getByRole('status')).toContainText('Session expired');
 });
 
-test('a closed stream stays red even after a successful command', async ({ page }) => {
-  await page.clock.install();
-  await page.route('**/channel', (route) =>
-    route.fulfill({ contentType: 'text/plain', body: 'L1' }),
-  );
-  await page.evaluate(() => window.dispatchEvent(new Event('test-closed')));
-  await expect(page.getByRole('status')).toHaveClass(/bg-red-900/);
+test('Stop works before SSE and follows local selections while events stall', async ({ page }) => {
+  const commands: unknown[] = [];
+  await page.route('**/command', (route) => {
+    commands.push(route.request().postDataJSON());
+    return route.fulfill({ status: 200 });
+  });
+  const stop = page.getByRole('button', { name: 'Stop' });
+  await stop.click();
+  await expect.poll(() => commands).toEqual([{ command: 'stop' }]);
+  await select(page, 'L1');
   await page.getByRole('button', { name: 'Select L2' }).click();
-  await page.clock.fastForward(60_000);
-  await expect(page.getByRole('status')).toHaveClass(/bg-red-900/);
+  await expect(page.getByRole('button', { name: 'Select L2' })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+  await stop.click();
+  await expect.poll(() => commands).toContainEqual({ command: 'stop', channel: 'L2' });
+});
+
+test('closed stream stays red, announces failures and retries automatically', async ({ page }) => {
+  await page.clock.install();
+  await page.route('**/channel', (route) => route.abort());
+  await page.evaluate(() => window.dispatchEvent(new Event('test-closed')));
+  const status = page.getByRole('status');
+  await expect(status).toHaveClass(/bg-red-900/);
+  await page.route('**/command', (route) => route.abort());
+  await page.getByRole('button', { name: 'Select L2' }).click();
+  await expect(status).toContainText('No confirmation');
+  await page.clock.fastForward(3000);
+  await expect(status).toContainText('Disconnected');
+  await expect(status).toHaveClass(/bg-red-900/);
+  await page.clock.fastForward(8000);
+  await expect(status).toHaveClass(/bg-green-900/);
+  await select(page, 'L3');
+  await expect(page.getByRole('button', { name: 'Select L3' })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
 });

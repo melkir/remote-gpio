@@ -6,9 +6,11 @@ export type Connection = 'connecting' | 'open' | 'closed';
 
 // EventSource hides the HTTP status. Only reload for a confirmed Access challenge.
 async function checkSession() {
-  const response = await fetch('/channel', { redirect: 'manual', cache: 'no-store' }).catch(
-    () => null,
-  );
+  const response = await fetch('/channel', {
+    redirect: 'manual',
+    cache: 'no-store',
+    signal: AbortSignal.timeout(5000),
+  }).catch(() => null);
   if (response && isAccessChallenge(response)) await recoverAccessSession();
 }
 
@@ -18,20 +20,31 @@ export function useSelectionEvents() {
   const [connection, setConnection] = useState<Connection>('connecting');
 
   useEffect(() => {
-    const events = new EventSource('/events');
-    events.addEventListener('open', () => setConnection('open'));
-    events.addEventListener('selection', (event: MessageEvent<string>) => {
-      const channel = event.data.trim();
-      if (isChannel(channel)) setSelection(channel);
-    });
-    events.addEventListener('error', () => {
-      const closed = events.readyState === EventSource.CLOSED;
-      setConnection(closed ? 'closed' : 'connecting');
-      if (closed) void checkSession();
-    });
-
-    return () => events.close();
+    let events: EventSource;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    function connect() {
+      events = new EventSource('/events');
+      events.addEventListener('open', () => setConnection('open'));
+      events.addEventListener('selection', (event: MessageEvent<string>) => {
+        const channel = event.data.trim();
+        if (isChannel(channel)) setSelection(channel);
+      });
+      events.addEventListener('error', () => {
+        const closed = events.readyState === EventSource.CLOSED;
+        setConnection(closed ? 'closed' : 'connecting');
+        if (closed) {
+          events.close();
+          void checkSession();
+          retry = setTimeout(connect, 10_000);
+        }
+      });
+    }
+    connect();
+    return () => {
+      clearTimeout(retry);
+      events.close();
+    };
   }, []);
 
-  return { selection, connection };
+  return { selection, setSelection, connection };
 }
