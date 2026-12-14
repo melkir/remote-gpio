@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::config::{self, Config, Driver};
 use crate::model::{Button, Channel};
@@ -276,12 +276,7 @@ fn transmit(spi: &mut Box<dyn Write + Send>, pi: &mut TcpStream, wave: &Wave) ->
     spi.write_all(&[CC1101_STX])?;
     let mut sent = || -> Result<()> {
         pigpio(pi, WVTX, id, 0, &[])?;
-        // The DMA engine plays the wave on its own; sleep through it, poll the tail.
-        std::thread::sleep(wave.duration.saturating_sub(Duration::from_millis(20)));
-        while pigpio(pi, WVBSY, 0, 0, &[])? != 0 {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        Ok(())
+        wait_for_wave(wave.duration, || Ok(pigpio(pi, WVBSY, 0, 0, &[])? != 0))
     };
     let sent = sent();
     if sent.is_err() {
@@ -292,6 +287,19 @@ fn transmit(spi: &mut Box<dyn Write + Send>, pi: &mut TcpStream, wave: &Wave) ->
     sent?;
     deleted?;
     Ok(idled?)
+}
+
+// Socket timeouts cannot catch a daemon that keeps replying "busy".
+fn wait_for_wave(duration: Duration, mut busy: impl FnMut() -> Result<bool>) -> Result<()> {
+    let deadline = Instant::now() + duration + Duration::from_secs(1);
+    std::thread::sleep(duration.saturating_sub(Duration::from_millis(20)));
+    while busy()? {
+        if Instant::now() >= deadline {
+            bail!("pigpiod still busy one second after expected wave completion");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
 }
 
 fn connect_pigpio(gdo0: u8) -> Result<TcpStream> {
@@ -344,6 +352,17 @@ fn open_spi(path: &str) -> Result<Box<dyn Write + Send>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn continuously_busy_wave_times_out() {
+        let mut polls = 0;
+        let result = wait_for_wave(Duration::ZERO, || {
+            polls += 1;
+            anyhow::ensure!(polls < 500, "poll limit exceeded");
+            Ok(true)
+        });
+        assert!(result.unwrap_err().to_string().contains("still busy"));
+    }
 
     #[test]
     fn frame_matches_known_vector() {

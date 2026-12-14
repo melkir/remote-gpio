@@ -20,8 +20,8 @@ use crate::model::{Channel, Request};
 
 pub const ADDR: (&str, u16) = ("127.0.0.1", 5002);
 
-pub async fn serve(blinds: Arc<Blinds>) -> Result<()> {
-    let app = Router::new()
+fn router(blinds: Arc<Blinds>) -> Router {
+    Router::new()
         .route("/channel", get(|State(b): State<Arc<Blinds>>| async move { b.snapshot().selected.as_str() }))
         .route("/events", get(events))
         .route("/command", post(command))
@@ -30,7 +30,11 @@ pub async fn serve(blinds: Arc<Blinds>) -> Result<()> {
             get(|ws: WebSocketUpgrade, State(b): State<Arc<Blinds>>| async move { ws.on_upgrade(|s| socket(s, b)) }),
         )
         .fallback(assets)
-        .with_state(blinds);
+        .with_state(blinds)
+}
+
+pub async fn serve(blinds: Arc<Blinds>) -> Result<()> {
+    let app = router(blinds);
     let listener = tokio::net::TcpListener::bind(ADDR).await?;
     tracing::info!("listening on http://{}", listener.local_addr()?);
     Ok(axum::serve(listener, app).await?)
@@ -79,30 +83,49 @@ async fn events(State(blinds): State<Arc<Blinds>>) -> Sse<impl Stream<Item = Res
 /// Bidirectional API for non-browser clients: pushes the selection as text,
 /// accepts the `POST /command` JSON as text frames.
 async fn socket(socket: WebSocket, blinds: Arc<Blinds>) {
-    let (mut tx, mut rx) = socket.split();
+    let (mut tx, rx) = socket.split();
     let mut updates = Box::pin(selections(blinds.subscribe()));
-    let mut ping = tokio::time::interval(Duration::from_secs(30));
-    loop {
-        let sent = tokio::select! {
-            Some(channel) = updates.next() => tx.send(Message::Text(channel.as_str().into())).await,
-            _ = ping.tick() => tx.send(Message::Ping(axum::body::Bytes::new())).await,
-            message = rx.next() => match message {
-                Some(Ok(Message::Text(text))) => {
-                    match serde_json::from_str::<Request>(&text) {
-                        Ok(request) => {
-                            let blinds = Arc::clone(&blinds);
-                            tokio::spawn(async move { run(&blinds, request).await });
-                        }
-                        Err(e) => tracing::warn!("invalid WebSocket command: {e}"),
-                    }
-                    Ok(())
-                }
-                Some(Ok(_)) => Ok(()),
-                Some(Err(_)) | None => return,
-            },
+    let (errors, mut notifications) = tokio::sync::mpsc::channel(8);
+    // A slow reader must not block subsequent commands, especially Stop.
+    let receive = receive_commands(rx, blinds, errors);
+    let transmit = async move {
+        let mut ping = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            let message = tokio::select! {
+                Some(channel) = updates.next() => Message::Text(channel.as_str().into()),
+                _ = ping.tick() => Message::Ping(axum::body::Bytes::new()),
+                error = notifications.recv() => match error {
+                    Some(error) => Message::Text(serde_json::json!({ "error": error }).to_string().into()),
+                    None => return,
+                },
+            };
+            if tx.send(message).await.is_err() {
+                return;
+            }
+        }
+    };
+    tokio::pin!(receive);
+    tokio::select! {
+        () = &mut receive => {},
+        () = transmit => receive.await,
+    }
+}
+
+async fn receive_commands(
+    mut rx: impl Stream<Item = Result<Message, axum::Error>> + Unpin,
+    blinds: Arc<Blinds>,
+    errors: tokio::sync::mpsc::Sender<String>,
+) {
+    while let Some(Ok(message)) = rx.next().await {
+        let Message::Text(text) = message else { continue };
+        let result = match serde_json::from_str::<Request>(&text) {
+            Ok(request) => run(&blinds, request).await,
+            Err(e) => Err(format!("invalid command: {e}")),
         };
-        if sent.is_err() {
-            return;
+        if let Err(error) = result {
+            if errors.try_send(error).is_err() {
+                tracing::warn!("dropping WebSocket error notification");
+            }
         }
     }
 }
@@ -120,5 +143,73 @@ async fn assets(uri: Uri) -> Response {
     match file.or_else(|| Assets::get("index.html")) {
         Some(file) => ([(header::CONTENT_TYPE, file.metadata.mimetype().to_owned())], file.data).into_response(),
         None => (StatusCode::NOT_FOUND, "no frontend embedded; run `bun --cwd=app run dev`").into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Timing;
+    use crate::model::{Blind, Percent};
+    use crate::rts::Transmitter;
+    use tokio_tungstenite::{connect_async, tungstenite::Message as Frame};
+
+    #[tokio::test]
+    async fn websocket_applies_commands_in_order_before_reporting_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let radio = Transmitter::open_fake(dir.path().join("rts.json")).unwrap();
+        let blinds = Blinds::new(radio, [Timing::default(); 4], dir.path().join("positions.json"));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+        let app = router(Arc::clone(&blinds));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (mut ws, _) = connect_async(url).await.unwrap();
+        for command in [
+            r#"{"command":"select","channel":"L2"}"#,
+            r#"{"command":"down"}"#,
+            r#"{"command":"select","channel":"L3"}"#,
+            "invalid",
+        ] {
+            ws.feed(Frame::text(command)).await.unwrap();
+        }
+        ws.flush().await.unwrap();
+        // Selection notifications can be coalesced. The error is a barrier
+        // for all preceding commands on this socket.
+        let received_error = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(frame) = ws.next().await {
+                if let Frame::Text(text) = frame.unwrap() {
+                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
+                        return json["error"].is_string();
+                    }
+                }
+            }
+            false
+        })
+        .await
+        .unwrap();
+        assert!(received_error);
+        let state = blinds.snapshot();
+        assert_eq!(state.selected, Channel::L3);
+        assert_eq!(state.blind(Blind::B2).target, Percent::CLOSED);
+        assert_eq!(state.blind(Blind::B1).target, Percent::OPEN);
+        assert_eq!(state.blind(Blind::B3).target, Percent::OPEN);
+        server.abort();
+    }
+    #[tokio::test]
+    async fn unread_errors_do_not_block_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let radio = Transmitter::open_fake(dir.path().join("rts.json")).unwrap();
+        let b = Blinds::new(radio, [Timing::default(); 4], dir.path().join("positions.json"));
+        let (errors, replies) = tokio::sync::mpsc::channel(1);
+        let frames =
+            [r#"{"command":"down"}"#, "bad", "bad", r#"{"command":"stop"}"#].map(|text| Ok(Message::Text(text.into())));
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            receive_commands(futures_util::stream::iter(frames), Arc::clone(&b), errors),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(b.snapshot().blind(Blind::B1).state(), 2);
     }
 }
