@@ -2,6 +2,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "test:e2e": "bun run build && playwright test",
     "cn:build": "cn build --content 'src/**/*.{ts,tsx}' -o src/lib/cn-tables.ts",
     "predev": "bun run cn:build",
     "dev": "vite",
@@ -24,6 +25,7 @@
     "use-haptic": "^1.1.13"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.0",
     "@preact/preset-vite": "^2.10.5",
     "@types/node": "^26.0.0",
     "@typescript/native-preview": "^7.0.0-dev.20260524.1",
