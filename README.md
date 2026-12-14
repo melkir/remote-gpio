@@ -29,6 +29,14 @@ Next steps:
 - HomeKit pairing code and QR: `somfy homekit`. See [docs/HAP.md](docs/HAP.md).
 - Logs: `journalctl -u somfy -f`.
 
+### Health and recovery
+
+Run `curl -sS http://127.0.0.1:5002/health` on the Pi. This reads controller state without transmitting. HTTP 200 means ready. HTTP 503 indicates shutdown, a failed last transmission or a movement-state write error. Check `journalctl -u somfy` for command duration (`elapsed_ms`) and timed-stop delays (`late_ms`).
+
+- `last_send_ok` starts at `null`. A successful send clears a previous failure. `send_failures` counts failed sends since startup. The motors provide no acknowledgement.
+- `uncertain` lists channels whose position estimates may be stale after an interrupted move or invalid state. Startup never moves a blind. Fully open or close each listed blind and let it finish before relying on partial targets. HomeKit still shows the last estimate.
+- If `storage_error` is true, check free space and state directory permissions. The controller still attempts commands, but crash recovery may be incomplete until a successful checkpoint.
+
 ### Upgrade
 
 ```bash

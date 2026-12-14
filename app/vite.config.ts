@@ -12,6 +12,7 @@ export default defineConfig({
   server: {
     proxy: {
       '/command': 'http://localhost:5002',
+      '/health': 'http://localhost:5002',
       '/events': 'http://localhost:5002',
       '/channel': 'http://localhost:5002',
       '/ws': { target: 'ws://localhost:5002', ws: true },
@@ -31,7 +32,7 @@ export default defineConfig({
       registerType: 'autoUpdate',
       useCredentials: true,
       workbox: {
-        navigateFallbackDenylist: [/^\/events/, /^\/ws/, /^\/command/, /^\/channel/],
+        navigateFallbackDenylist: [/^\/health/, /^\/events/, /^\/ws/, /^\/command/, /^\/channel/],
       },
       manifest: {
         theme_color: '#0F172A',

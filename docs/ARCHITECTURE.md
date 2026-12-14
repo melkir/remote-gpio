@@ -74,6 +74,7 @@ Example: `{"command":"target","channel":"L2","value":50}`, or from the CLI `somf
 | Route           | Behavior                                                                                                                  |
 | --------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | `POST /command` | `200` on success, `500` with the error text when the radio fails. Malformed bodies are rejected by axum's `Json` extractor (e.g. `422` for an unknown command, a missing channel on `prog`, or `value` > 100). |
+| `GET /health`   | Passive controller snapshot with readiness, transmission history, storage status and uncertain channels. See [operator notes](../README.md#health-and-recovery). |
 | `GET /channel`  | Selected channel as plain text.                                                                                           |
 | `GET /events`   | SSE `selection` events: the current channel on connect, then each change.                                                 |
 | `GET /ws`       | Pushes the selected channel as text; processes `Request` JSON frames in order per connection. Invalid or failed commands return `{"error":"…"}` to the sender. Pings every 30 s. |
@@ -84,7 +85,7 @@ Example: `{"command":"target","channel":"L2","value":50}`, or from the CLI `somf
 `blinds::Blinds` is the only path to the radio:
 
 - **Serialization.** A `tokio::sync::Mutex` is held for the whole of every press, move, and timed-move completion, so commands never interleave. Radio I/O runs in `spawn_blocking`.
-- **State.** One `watch::Sender<Snapshot>` holds `selected: Channel` and `[Position { current, target }; 4]`. SSE/WS derive selection changes from it; each HAP connection diffs snapshots for events. Motion state (opening / closing / stopped) is derived from `target` vs `current`, never stored.
+- **State.** One `watch::Sender<Snapshot>` holds controller health, `selected: Channel` and `[Position { current, target }; 4]`. SSE/WS derive selection changes from it; each HAP connection diffs snapshots for events. Motion state (opening / closing / stopped) is derived from `target` vs `current`, never stored.
 - **Selection** is UI state only: it is not persisted and starts at `L1`.
 - **Positions** are estimates; there are no sensors. Every movement is a timed move from the current estimate: `up` and `down` run toward 100 / 0 for the full remaining travel time, and `target` runs toward its value, then sends `stop` after the proportional travel time from [timed positioning](HARDWARE.md#timed-positioning). `stop` freezes the estimate, interpolated along the move in flight. Each blind's move starts from where it is when its own frame has gone out, and a lost `stop` settles the blind at the end it was heading for. Endpoint targets (0/100) send no `stop`. When all four blinds head the same way, one `ALL` frame starts them, and when all four reach interior targets together, one `ALL` `stop` halts them. (`stop` is never sent to a blind at rest: RTS motors treat that as "go to my position".)
 - **Timed moves** are tasks in a `JoinSet`, with a per-blind `AbortHandle`. An `up` / `down` / `stop` press on a blind cancels its timed move; a new target replaces it.
@@ -107,7 +108,7 @@ sequenceDiagram
   B->>B: save positions.json
 ```
 
-On SIGINT/SIGTERM, `serve` stops accepting commands other than `stop` and waits up to 60 s for timed moves so their final `stop` goes out and the result is saved; a second signal exits immediately. Moves still running when it exits are recorded at the end stop they were heading for, since the motor runs on without its `stop`. A crash or power loss mid-move is not covered: the blind runs to its limit and the saved position keeps its last estimate.
+On SIGINT/SIGTERM, `serve` stops accepting commands other than `stop` and waits up to 60 s for timed moves so their final `stop` goes out and the result is saved; a second signal exits immediately. Moves still running when it exits are recorded at the end stop they were heading for, since the motor runs on without its `stop`. After an abrupt exit the motor may have continued or lost power. The controller retains its last estimate and marks the affected channel uncertain. A full uninterrupted trip to an end stop clears the flag, even if the saved estimate already matched that endpoint.
 
 ## Persistence
 
@@ -116,10 +117,11 @@ State lives in `$STATE_DIRECTORY` (systemd `StateDirectory=somfy`), else `SOMFY_
 | File             | Owner         | Contents                                                                     |
 | ---------------- | ------------- | ---------------------------------------------------------------------------- |
 | `rts.json`       | `rts.rs`      | Per-channel remote ID and rolling-code reserve ([RTS_DRIVER.md](RTS_DRIVER.md#rolling-codes)). |
-| `positions.json` | `blinds.rs`   | Last estimated position per blind, keyed `"2"`–`"5"` (HomeKit aids).         |
+| `motion.json`    | `positions.rs` | Four flags in L1–L4 order covering ongoing moves and uncertain estimates. |
+| `positions.json` | `positions.rs`   | Last estimated position per blind, keyed `"2"`–`"5"` (HomeKit aids).         |
 | `hap.json`       | `hap/state.rs`| HomeKit identity and pairings ([HAP.md](HAP.md#persistent-state)).           |
 
-Persisted positions are never replayed to the radio on startup.
+Before a direction frame, the controller saves motion flags for the affected channels alongside any existing moves or uncertainty. On completion it saves estimates before clearing flags. A crash between writes can conservatively flag a completed move. Missing files are normal on first use or upgrade. Invalid state is logged and affected estimates are flagged. Persisted positions are never replayed to the radio on startup.
 
 ## Deployment
 
