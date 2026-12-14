@@ -1,11 +1,11 @@
 import { useLongPress } from '@uidotdev/usehooks';
 import { ChevronDown, ChevronUp, Circle, CircleDot, Pause } from 'lucide-preact';
-import { useRef } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { useHaptic } from 'use-haptic';
 
 import { Button } from '@/components/ui/button';
 import { type Connection, useSelectionEvents } from '@/hooks/use-selection-events';
-import { type Channel, send } from '@/lib/api';
+import { CHANNELS, type Channel, type Request, send } from '@/lib/api';
 import { cn } from '@/lib/utils';
 
 const ACTIONS = [
@@ -27,16 +27,49 @@ const STATUS: Record<Connection, { className: string; label: string }> = {
   closed: { className: 'bg-red-900', label: 'Disconnected from blinds' },
 };
 
+function useCommands() {
+  const [pending, setPending] = useState(0);
+  const [failure, setFailure] = useState<string | null>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(timerRef.current), []);
+
+  async function submit(request: Request) {
+    setFailure(null);
+    setPending((count) => count + 1);
+    const error = await send(request);
+    setPending((count) => count - 1);
+    if (error) {
+      clearTimeout(timerRef.current);
+      const action = [request.command, request.channel].filter(Boolean).join(' ');
+      setFailure(`${error} · ${action}`);
+      timerRef.current = setTimeout(() => setFailure(null), 2000);
+    }
+  }
+
+  return { submit, pending, failure };
+}
+
 export function App() {
-  const { selection, connection } = useSelectionEvents();
-  const status = STATUS[connection];
+  const { selection, setSelection, connection } = useSelectionEvents();
+  const { submit, pending, failure } = useCommands();
+  const status =
+    STATUS[connection === 'closed' || failure ? 'closed' : pending ? 'connecting' : connection];
+  const announcement = failure ?? (pending ? 'Sending command' : STATUS[connection].label);
+
+  // Movement commands explicitly target the local choice, even if SSE is delayed.
+  function select(channel?: Channel) {
+    const target =
+      channel ?? (selection && CHANNELS[(CHANNELS.indexOf(selection) + 1) % CHANNELS.length]);
+    if (target) setSelection(target);
+    void submit(target ? { command: 'select', channel: target } : { command: 'select' });
+  }
   const lit = (channel: Channel) => selection === channel || selection === 'ALL';
 
   return (
     <div className="flex min-h-screen flex-col items-center justify-evenly gap-4 pt-4">
       {/* Live regions announce text changes, not attribute changes. */}
       <div role="status" className={cn('absolute top-0 h-4 w-72 rounded-b-full', status.className)}>
-        <span className="sr-only">{status.label}</span>
+        <span className="sr-only">{announcement}</span>
       </div>
 
       {ACTIONS.map(({ command, label, icon, size }) => (
@@ -45,7 +78,10 @@ export function App() {
           variant="outline"
           className={size}
           aria-label={label}
-          onClick={() => void send({ command })}
+          disabled={!selection && command !== 'stop'}
+          onClick={() =>
+            void submit(selection ? { command, channel: selection } : { command: 'stop' })
+          }
         >
           {icon}
         </Button>
@@ -59,20 +95,20 @@ export function App() {
             className="size-12"
             aria-label={`Select ${channel}`}
             aria-pressed={lit(channel)}
-            onClick={() => void send({ command: 'select', channel })}
+            onClick={() => select(channel)}
           >
             <Circle className="size-6" fill={lit(channel) ? 'currentColor' : undefined} />
           </Button>
         ))}
       </div>
 
-      <CycleButton />
+      <CycleButton select={select} />
     </div>
   );
 }
 
 /** Tap cycles the selection; a long press selects ALL. */
-function CycleButton() {
+function CycleButton({ select }: { select: (channel?: Channel) => void }) {
   const { triggerHaptic: shortHaptic } = useHaptic(100);
   const { triggerHaptic: longHaptic } = useHaptic(200);
   // `useLongPress` never suppresses the click fired on release; without this
@@ -81,7 +117,7 @@ function CycleButton() {
   const longPress = useLongPress(
     () => {
       longPressedRef.current = true;
-      void send({ command: 'select', channel: 'ALL' });
+      select('ALL');
     },
     {
       threshold: 500,
@@ -94,7 +130,7 @@ function CycleButton() {
   );
   const cycle = () => {
     if (longPressedRef.current) longPressedRef.current = false;
-    else void send({ command: 'select' });
+    else select();
   };
 
   return (

@@ -16,6 +16,7 @@ export function isAccessChallenge(response: Response): boolean {
   return (
     response.status === 401 ||
     response.status === 403 ||
+    response.type === 'opaqueredirect' ||
     response.redirected ||
     (response.headers.get('content-type') ?? '').includes('text/html')
   );
@@ -33,16 +34,21 @@ export async function recoverAccessSession(): Promise<void> {
   location.reload();
 }
 
-export async function send(request: Request): Promise<void> {
+export async function send(request: Request): Promise<string | null> {
   try {
     const response = await fetch('/command', {
       method: 'POST',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(15_000),
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(request),
     });
-    if (isAccessChallenge(response)) await recoverAccessSession();
-    else if (!response.ok) console.warn('[command] failed:', await response.text());
-  } catch (error) {
-    console.warn('[command] failed:', error);
+    if (isAccessChallenge(response)) {
+      void recoverAccessSession();
+      return 'Session expired. Sign in again.';
+    }
+    return response.ok ? null : 'Command failed';
+  } catch {
+    return 'No confirmation';
   }
 }

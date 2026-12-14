@@ -54,3 +54,5 @@ jobs:
       - run: bun run lint
       - run: bun run typecheck
       - run: bun run build
+      - run: bunx playwright install --with-deps chromium --only-shell
+      - run: bunx playwright test

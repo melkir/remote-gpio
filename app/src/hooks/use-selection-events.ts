@@ -1,11 +1,18 @@
 import { useEffect, useState } from 'preact/hooks';
 
-import { type Channel, isChannel, recoverAccessSession } from '@/lib/api';
+import { type Channel, isChannel, isAccessChallenge, recoverAccessSession } from '@/lib/api';
 
 export type Connection = 'connecting' | 'open' | 'closed';
 
-/** Treat the stream as down once it has been reconnecting this long. */
-const DOWN_AFTER_MS = 30_000;
+// EventSource hides the HTTP status. Only reload for a confirmed Access challenge.
+async function checkSession() {
+  const response = await fetch('/channel', {
+    redirect: 'manual',
+    cache: 'no-store',
+    signal: AbortSignal.timeout(5000),
+  }).catch(() => null);
+  if (response && isAccessChallenge(response)) await recoverAccessSession();
+}
 
 /** Live selection from `GET /events`; the server sends the current value on connect. */
 export function useSelectionEvents() {
@@ -13,33 +20,32 @@ export function useSelectionEvents() {
   const [connection, setConnection] = useState<Connection>('connecting');
 
   useEffect(() => {
-    const events = new EventSource('/events');
-    let downTimer: ReturnType<typeof setTimeout> | undefined;
-    const down = () => {
-      setConnection('closed');
-      void recoverAccessSession();
-    };
-
-    events.addEventListener('open', () => {
-      clearTimeout(downTimer);
-      downTimer = undefined;
-      setConnection('open');
-    });
-    events.addEventListener('selection', (event: MessageEvent<string>) => {
-      const channel = event.data.trim();
-      if (isChannel(channel)) setSelection(channel);
-    });
-    events.addEventListener('error', () => {
-      if (events.readyState === EventSource.CLOSED) return down();
+    let events: EventSource;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    function connect() {
       setConnection('connecting');
-      downTimer ??= setTimeout(down, DOWN_AFTER_MS);
-    });
-
+      events = new EventSource('/events');
+      events.addEventListener('open', () => setConnection('open'));
+      events.addEventListener('selection', (event: MessageEvent<string>) => {
+        const channel = event.data.trim();
+        if (isChannel(channel)) setSelection(channel);
+      });
+      events.addEventListener('error', () => {
+        const closed = events.readyState === EventSource.CLOSED;
+        setConnection(closed ? 'closed' : 'connecting');
+        if (closed) {
+          events.close();
+          void checkSession();
+          retry = setTimeout(connect, 10_000);
+        }
+      });
+    }
+    connect();
     return () => {
-      clearTimeout(downTimer);
+      clearTimeout(retry);
       events.close();
     };
   }, []);
 
-  return { selection, connection };
+  return { selection, setSelection, connection };
 }
