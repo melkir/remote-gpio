@@ -195,7 +195,7 @@ mod tests {
         let (status, failed) = probe().await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(failed["last_send_ok"], false);
-        assert_eq!(failed["uncertain"], serde_json::json!(["L1"]));
+        assert_eq!(failed["uncertain"], serde_json::json!([]));
         std::fs::remove_dir(tmp).unwrap();
         b.handle(Request::Stop { channel: Some(Channel::L1) }).await.unwrap();
         let (status, recovered) = probe().await;
