@@ -20,8 +20,8 @@ use crate::model::{Channel, Request};
 
 pub const ADDR: (&str, u16) = ("127.0.0.1", 5002);
 
-pub async fn serve(blinds: Arc<Blinds>) -> Result<()> {
-    let app = Router::new()
+fn router(blinds: Arc<Blinds>) -> Router {
+    Router::new()
         .route("/channel", get(|State(b): State<Arc<Blinds>>| async move { b.snapshot().selected.as_str() }))
         .route("/events", get(events))
         .route("/command", post(command))
@@ -30,7 +30,11 @@ pub async fn serve(blinds: Arc<Blinds>) -> Result<()> {
             get(|ws: WebSocketUpgrade, State(b): State<Arc<Blinds>>| async move { ws.on_upgrade(|s| socket(s, b)) }),
         )
         .fallback(assets)
-        .with_state(blinds);
+        .with_state(blinds)
+}
+
+pub async fn serve(blinds: Arc<Blinds>) -> Result<()> {
+    let app = router(blinds);
     let listener = tokio::net::TcpListener::bind(ADDR).await?;
     tracing::info!("listening on http://{}", listener.local_addr()?);
     Ok(axum::serve(listener, app).await?)
@@ -88,14 +92,15 @@ async fn socket(socket: WebSocket, blinds: Arc<Blinds>) {
             _ = ping.tick() => tx.send(Message::Ping(axum::body::Bytes::new())).await,
             message = rx.next() => match message {
                 Some(Ok(Message::Text(text))) => {
-                    match serde_json::from_str::<Request>(&text) {
-                        Ok(request) => {
-                            let blinds = Arc::clone(&blinds);
-                            tokio::spawn(async move { run(&blinds, request).await });
-                        }
-                        Err(e) => tracing::warn!("invalid WebSocket command: {e}"),
+                    // Apply backpressure and preserve command order on this connection.
+                    let result = match serde_json::from_str::<Request>(&text) {
+                        Ok(request) => run(&blinds, request).await,
+                        Err(e) => Err(format!("invalid command: {e}")),
+                    };
+                    match result {
+                        Ok(()) => Ok(()),
+                        Err(error) => tx.send(Message::Text(serde_json::json!({ "error": error }).to_string().into())).await,
                     }
-                    Ok(())
                 }
                 Some(Ok(_)) => Ok(()),
                 Some(Err(_)) | None => return,
@@ -120,5 +125,56 @@ async fn assets(uri: Uri) -> Response {
     match file.or_else(|| Assets::get("index.html")) {
         Some(file) => ([(header::CONTENT_TYPE, file.metadata.mimetype().to_owned())], file.data).into_response(),
         None => (StatusCode::NOT_FOUND, "no frontend embedded; run `bun --cwd=app run dev`").into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Timing;
+    use crate::model::{Blind, Percent};
+    use crate::rts::Transmitter;
+    use tokio_tungstenite::{connect_async, tungstenite::Message as Frame};
+
+    #[tokio::test]
+    async fn websocket_applies_commands_in_order_before_reporting_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let radio = Transmitter::open_fake(dir.path().join("rts.json")).unwrap();
+        let blinds = Blinds::new(radio, [Timing::default(); 4], dir.path().join("positions.json"));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+        let app = router(Arc::clone(&blinds));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (mut ws, _) = connect_async(url).await.unwrap();
+        for command in [
+            r#"{"command":"select","channel":"L2"}"#,
+            r#"{"command":"down"}"#,
+            r#"{"command":"select","channel":"L3"}"#,
+            "invalid",
+        ] {
+            ws.feed(Frame::text(command)).await.unwrap();
+        }
+        ws.flush().await.unwrap();
+        // Selection notifications can be coalesced. The error is a barrier
+        // for all preceding commands on this socket.
+        let received_error = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(frame) = ws.next().await {
+                if let Frame::Text(text) = frame.unwrap() {
+                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
+                        return json["error"].is_string();
+                    }
+                }
+            }
+            false
+        })
+        .await
+        .unwrap();
+        assert!(received_error);
+        let state = blinds.snapshot();
+        assert_eq!(state.selected, Channel::L3);
+        assert_eq!(state.blind(Blind::B2).target, Percent::CLOSED);
+        assert_eq!(state.blind(Blind::B1).target, Percent::OPEN);
+        assert_eq!(state.blind(Blind::B3).target, Percent::OPEN);
+        server.abort();
     }
 }

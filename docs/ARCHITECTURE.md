@@ -76,7 +76,7 @@ Example: `{"command":"target","channel":"L2","value":50}`, or from the CLI `somf
 | `POST /command` | `200` on success, `500` with the error text when the radio fails. Malformed bodies are rejected by axum's `Json` extractor (e.g. `422` for an unknown command, a missing channel on `prog`, or `value` > 100). |
 | `GET /channel`  | Selected channel as plain text.                                                                                           |
 | `GET /events`   | SSE `selection` events: the current channel on connect, then each change.                                                 |
-| `GET /ws`       | Pushes the selected channel as text; accepts `Request` JSON text frames (invalid ones are logged and ignored). Pings every 30 s. |
+| `GET /ws`       | Pushes the selected channel as text; processes `Request` JSON frames in order per connection. Invalid or failed commands return `{"error":"…"}` to the sender. Pings every 30 s. |
 | fallback        | Embedded PWA (`app/dist`, via rust-embed). In development, use the Vite dev server on port 5173, which proxies the API.   |
 
 ## Controller

@@ -240,22 +240,24 @@ impl Blinds {
     }
 
     /// Record a move whose frame just went out and schedule its end. The blind
-    /// leaves from where it is now, after the frame, never from past `to`.
+    /// may already have crossed a nearby target during transmission.
     fn start(self: &Arc<Self>, moves: &mut Moves, blind: Blind, to: Percent, direction: Direction) -> Result<()> {
-        let here = self.estimate(moves, blind);
-        let from = match direction {
-            Direction::Up => here.min(to),
-            Direction::Down => here.max(to),
+        let from = self.estimate(moves, blind);
+        let to = match direction {
+            Direction::Up => from.max(to),
+            Direction::Down => from.min(to),
         };
         moves.cancel(blind);
-        if from == to {
+        if from == to && to == direction.end() {
             self.update(|blinds| blinds[blind.index()] = Position::at(to));
             return Ok(());
         }
         let tasks = moves.tasks()?;
         while tasks.try_join_next().is_some() {}
         self.update(|blinds| blinds[blind.index()] = Position { current: from, target: to });
-        let delay = self.timings[blind.index()].travel(from, to);
+        // Only an end stop halts on its own. Keep a timer even at zero
+        // distance so the normal stop, batching and failure paths still run.
+        let delay = if from == to { Duration::ZERO } else { self.timings[blind.index()].travel(from, to) };
         let this = Arc::clone(self);
         let task = tasks.spawn(async move {
             tokio::time::sleep(delay).await;
@@ -484,6 +486,25 @@ mod tests {
         assert!(b.finish_moves(Duration::from_secs(60)).await);
         assert_eq!(b.snapshot().blinds[0], Position::at(p(40)));
         assert_eq!(b.next_code(Channel::L1), 4); // down, down, stop
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retarget_reached_during_transmission_still_stops() {
+        for target_at_send in [50, 51] {
+            let dir = tempfile::tempdir().unwrap();
+            let b = blinds(&dir);
+            b.handle(target(0, Channel::L1)).await.unwrap();
+            tokio::time::advance(Duration::from_millis(4800)).await;
+            let mut moves = b.moves.lock().await;
+            assert_eq!(b.estimate(&moves, Blind::B1), p(52));
+            b.send(Channel::L1, Button::Down).await.unwrap();
+            tokio::time::advance(Duration::from_millis(200)).await;
+            b.start(&mut moves, Blind::B1, p(target_at_send), Direction::Down).unwrap();
+            drop(moves);
+            assert!(b.finish_moves(Duration::from_millis(50)).await);
+            assert_eq!(b.next_code(Channel::L1), 4); // down, down, stop
+            assert_eq!(b.snapshot().blind(Blind::B1), Position::at(p(50)));
+        }
     }
 
     #[tokio::test(start_paused = true)]
