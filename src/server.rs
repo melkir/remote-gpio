@@ -100,31 +100,49 @@ async fn events(State(blinds): State<Arc<Blinds>>) -> Sse<impl Stream<Item = Res
 /// Bidirectional API for non-browser clients: pushes the selection as text,
 /// accepts the `POST /command` JSON as text frames.
 async fn socket(socket: WebSocket, blinds: Arc<Blinds>) {
-    let (mut tx, mut rx) = socket.split();
+    let (mut tx, rx) = socket.split();
     let mut updates = Box::pin(selections(blinds.subscribe()));
-    let mut ping = tokio::time::interval(Duration::from_secs(30));
-    loop {
-        let sent = tokio::select! {
-            Some(channel) = updates.next() => tx.send(Message::Text(channel.as_str().into())).await,
-            _ = ping.tick() => tx.send(Message::Ping(axum::body::Bytes::new())).await,
-            message = rx.next() => match message {
-                Some(Ok(Message::Text(text))) => {
-                    // Apply backpressure and preserve command order on this connection.
-                    let result = match serde_json::from_str::<Request>(&text) {
-                        Ok(request) => run(&blinds, request).await,
-                        Err(e) => Err(format!("invalid command: {e}")),
-                    };
-                    match result {
-                        Ok(()) => Ok(()),
-                        Err(error) => tx.send(Message::Text(serde_json::json!({ "error": error }).to_string().into())).await,
-                    }
-                }
-                Some(Ok(_)) => Ok(()),
-                Some(Err(_)) | None => return,
-            },
+    let (errors, mut notifications) = tokio::sync::mpsc::channel(8);
+    // A slow reader must not block subsequent commands, especially Stop.
+    let receive = receive_commands(rx, blinds, errors);
+    let transmit = async move {
+        let mut ping = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            let message = tokio::select! {
+                Some(channel) = updates.next() => Message::Text(channel.as_str().into()),
+                _ = ping.tick() => Message::Ping(axum::body::Bytes::new()),
+                error = notifications.recv() => match error {
+                    Some(error) => Message::Text(serde_json::json!({ "error": error }).to_string().into()),
+                    None => return,
+                },
+            };
+            if tx.send(message).await.is_err() {
+                return;
+            }
+        }
+    };
+    tokio::pin!(receive);
+    tokio::select! {
+        () = &mut receive => {},
+        () = transmit => receive.await,
+    }
+}
+
+async fn receive_commands(
+    mut rx: impl Stream<Item = Result<Message, axum::Error>> + Unpin,
+    blinds: Arc<Blinds>,
+    errors: tokio::sync::mpsc::Sender<String>,
+) {
+    while let Some(Ok(message)) = rx.next().await {
+        let Message::Text(text) = message else { continue };
+        let result = match serde_json::from_str::<Request>(&text) {
+            Ok(request) => run(&blinds, request).await,
+            Err(e) => Err(format!("invalid command: {e}")),
         };
-        if sent.is_err() {
-            return;
+        if let Err(error) = result {
+            if errors.try_send(error).is_err() {
+                tracing::warn!("dropping WebSocket error notification");
+            }
         }
     }
 }
@@ -228,5 +246,22 @@ mod tests {
         assert_eq!(state.blind(Blind::B1).target, Percent::OPEN);
         assert_eq!(state.blind(Blind::B3).target, Percent::OPEN);
         server.abort();
+    }
+    #[tokio::test]
+    async fn unread_errors_do_not_block_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let radio = Transmitter::open_fake(dir.path().join("rts.json")).unwrap();
+        let b = Blinds::new(radio, [Timing::default(); 4], dir.path().join("positions.json"));
+        let (errors, replies) = tokio::sync::mpsc::channel(1);
+        let frames =
+            [r#"{"command":"down"}"#, "bad", "bad", r#"{"command":"stop"}"#].map(|text| Ok(Message::Text(text.into())));
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            receive_commands(futures_util::stream::iter(frames), Arc::clone(&b), errors),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(b.snapshot().blind(Blind::B1).state(), 2);
     }
 }
