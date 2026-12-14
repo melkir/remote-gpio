@@ -1,5 +1,5 @@
 //! HTTP API on `127.0.0.1:5002`: `POST /command`, `GET /events` (SSE),
-//! `GET /ws`, `GET /channel`, and the embedded PWA.
+//! `GET /health`, `GET /ws`, `GET /channel`, and the embedded PWA.
 
 use anyhow::Result;
 use axum::extract::ws::{Message, WebSocket};
@@ -16,13 +16,14 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 use crate::blinds::{Blinds, Snapshot};
-use crate::model::{Channel, Request};
+use crate::model::{Blind, Channel, Request};
 
 pub const ADDR: (&str, u16) = ("127.0.0.1", 5002);
 
 fn router(blinds: Arc<Blinds>) -> Router {
     Router::new()
         .route("/channel", get(|State(b): State<Arc<Blinds>>| async move { b.snapshot().selected.as_str() }))
+        .route("/health", get(health))
         .route("/events", get(events))
         .route("/command", post(command))
         .route(
@@ -38,6 +39,22 @@ pub async fn serve(blinds: Arc<Blinds>) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(ADDR).await?;
     tracing::info!("listening on http://{}", listener.local_addr()?);
     Ok(axum::serve(listener, app).await?)
+}
+
+/// A passive read: never wait for the operation lock or transmit a probe.
+async fn health(State(blinds): State<Arc<Blinds>>) -> impl IntoResponse {
+    let h = blinds.snapshot().health;
+    let ready = !h.draining && !h.storage_error && h.last_send_ok != Some(false);
+    let uncertain: Vec<_> = Blind::EVERY.into_iter().filter(|b| h.uncertain[b.index()]).map(Blind::channel).collect();
+    let status = if ready { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
+    (
+        status,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({
+            "ready": ready, "draining": h.draining, "storage_error": h.storage_error,
+            "last_send_ok": h.last_send_ok, "send_failures": h.send_failures, "uncertain": uncertain,
+        })),
+    )
 }
 
 async fn run(blinds: &Arc<Blinds>, request: Request) -> Result<(), String> {
@@ -153,6 +170,41 @@ mod tests {
     use crate::model::{Blind, Percent};
     use crate::rts::Transmitter;
     use tokio_tungstenite::{connect_async, tungstenite::Message as Frame};
+
+    #[tokio::test]
+    async fn health_is_passive_and_tracks_transmission_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let radio = Transmitter::open_fake(dir.path().join("rts.json")).unwrap();
+        let b = Blinds::new(radio, [Timing::default(); 4], dir.path().join("positions.json"));
+        let probe = || async {
+            let response = health(State(Arc::clone(&b))).await.into_response();
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+            (status, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap())
+        };
+        let (status, initial) = probe().await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(initial["last_send_ok"].is_null());
+
+        // Prevent the fake transmitter from reserving its first rolling code.
+        let tmp = dir.path().join("rts.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let request = Request::Down { channel: Some(Channel::L1) };
+        assert!(b.handle(request).await.is_err());
+        let (status, failed) = probe().await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(failed["last_send_ok"], false);
+        assert_eq!(failed["uncertain"], serde_json::json!([]));
+        std::fs::remove_dir(tmp).unwrap();
+        b.handle(Request::Stop { channel: Some(Channel::L1) }).await.unwrap();
+        let (status, recovered) = probe().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(recovered["send_failures"], 1);
+        assert_eq!(recovered["last_send_ok"], true);
+        assert!(b.finish_moves(Duration::from_secs(1)).await);
+        assert_eq!(probe().await.0, StatusCode::SERVICE_UNAVAILABLE);
+    }
 
     #[tokio::test]
     async fn websocket_applies_commands_in_order_before_reporting_errors() {

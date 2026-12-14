@@ -6,6 +6,7 @@ mod config;
 mod hap;
 mod model;
 mod ops;
+mod positions;
 mod rts;
 mod server;
 

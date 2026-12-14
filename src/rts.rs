@@ -213,6 +213,16 @@ enum Radio {
     },
 }
 
+/// A direction or Stop may have reached the motor even though the call failed.
+#[derive(Debug)]
+pub struct DeliveryUnknown;
+
+impl std::fmt::Display for DeliveryUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("radio delivery uncertain")
+    }
+}
+
 /// Owns the rolling codes and the radio. Blocking: call from `spawn_blocking`.
 pub struct Transmitter {
     codes: Codes,
@@ -250,8 +260,15 @@ impl Transmitter {
         if let Radio::Hardware { spi, pi } = &mut self.radio {
             if let Err(e) = transmit(spi, pi, &wave) {
                 tracing::warn!("rts transmit failed ({e:#}); reconnecting to pigpiod and retrying");
-                *pi = connect_pigpio(self.gdo0)?;
-                transmit(spi, pi, &wave)?;
+                let retry = connect_pigpio(self.gdo0).and_then(|connection| {
+                    *pi = connection;
+                    transmit(spi, pi, &wave)
+                });
+                // A failed reconnect cannot rule out delivery on the first attempt.
+                if e.is::<DeliveryUnknown>() && retry.as_ref().is_err_and(|err| !err.is::<DeliveryUnknown>()) {
+                    return retry.context(DeliveryUnknown);
+                }
+                return retry;
             }
         }
         Ok(())
@@ -284,9 +301,7 @@ fn transmit(spi: &mut Box<dyn Write + Send>, pi: &mut TcpStream, wave: &Wave) ->
     }
     let deleted = pigpio(pi, WVDEL, id, 0, &[]);
     let idled = spi.write_all(&[CC1101_SIDLE]);
-    sent?;
-    deleted?;
-    Ok(idled?)
+    sent.and(deleted).and(idled.map_err(Into::into)).context(DeliveryUnknown)
 }
 
 // Socket timeouts cannot catch a daemon that keeps replying "busy".

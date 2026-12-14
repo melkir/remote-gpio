@@ -4,7 +4,6 @@
 //! for a proportional time, then sending `stop`.
 
 use anyhow::{anyhow, Context, Result};
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -12,9 +11,10 @@ use tokio::sync::{watch, Mutex};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
 
-use crate::config::{self, Timing};
+use crate::config::Timing;
 use crate::model::{Blind, Button, Channel, Percent, Request};
-use crate::rts::Transmitter;
+use crate::positions;
+use crate::rts::{DeliveryUnknown, Transmitter};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Position {
@@ -42,6 +42,16 @@ impl Position {
 pub struct Snapshot {
     pub selected: Channel,
     pub blinds: [Position; 4],
+    pub health: Health,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Health {
+    pub uncertain: [bool; 4],
+    pub last_send_ok: Option<bool>,
+    pub send_failures: u64,
+    pub storage_error: bool,
+    pub draining: bool,
 }
 
 impl Snapshot {
@@ -101,19 +111,12 @@ impl Moves {
 
 impl Blinds {
     pub fn new(radio: Transmitter, timings: [Timing; 4], positions_file: PathBuf) -> Arc<Self> {
-        let saved: BTreeMap<String, u8> = std::fs::read_to_string(&positions_file)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
-        // Keys are HomeKit accessory ids (blind number + 1), kept for compatibility.
-        let blinds = Blind::EVERY.map(|b| {
-            let saved = saved.get(&(b.number() + 1).to_string()).copied().and_then(|v| Percent::try_from(v).ok());
-            Position::at(saved.unwrap_or(Percent::OPEN))
-        });
+        let (blinds, uncertain) = positions::load(&positions_file);
+        let health = Health { uncertain, ..Health::default() };
         Arc::new(Self {
             radio: Arc::new(StdMutex::new(radio)),
             timings,
-            state: watch::Sender::new(Snapshot { selected: Channel::L1, blinds }),
+            state: watch::Sender::new(Snapshot { selected: Channel::L1, blinds, health }),
             moves: Mutex::default(),
             positions_file,
         })
@@ -181,21 +184,17 @@ impl Blinds {
                 return self.send(channel, button).await;
             }
         };
-        if direction.is_some() {
-            moves.tasks()?;
-        }
-        self.send(channel, button).await?;
         if let Some(direction) = direction {
-            for &blind in channel.blinds() {
-                self.start(&mut moves, blind, direction.end(), direction, channel)?;
-            }
-            return Ok(());
+            moves.tasks()?;
+            let targets = channel.blinds().iter().map(|&b| (b, direction.end()));
+            return self.drive(&mut moves, channel, direction, targets).await;
         }
+        self.send_motion(&mut moves, channel, button).await?;
         let settled: Vec<_> = channel.blinds().iter().map(|&b| (b, self.estimate(&moves, b))).collect();
         for &(b, _) in &settled {
             moves.cancel(b);
         }
-        self.update(|blinds| {
+        self.settle(&moves, |blinds| {
             for &(b, at) in &settled {
                 blinds[b.index()] = Position::at(at);
             }
@@ -216,9 +215,28 @@ impl Blinds {
             wanted[blind.index()] = Some(to);
         }
         let now = self.snapshot();
+        // Validate the entire request before sending any frames.
+        for b in Blind::EVERY {
+            if now.health.uncertain[b.index()]
+                && wanted[b.index()].is_some_and(|to| to != Percent::OPEN && to != Percent::CLOSED)
+            {
+                anyhow::bail!(
+                    "position uncertain on {}; fully open or close before setting a partial target",
+                    b.channel()
+                );
+            }
+        }
         let mut plan = Vec::new();
         for (blind, to) in Blind::EVERY.into_iter().zip(wanted).filter_map(|(b, to)| Some((b, to?))) {
-            if now.blind(blind).target == to {
+            // An interrupted move may have left the blind anywhere, even
+            // when the requested end stop matches the saved estimate.
+            let uncertain = now.health.uncertain[blind.index()];
+            if now.blind(blind).target == to && (!uncertain || moves.running[blind.index()].is_some()) {
+                continue;
+            }
+            if uncertain {
+                let direction = if to == Percent::OPEN { Direction::Up } else { Direction::Down };
+                plan.push((blind, to, direction));
                 continue;
             }
             let here = self.estimate(&moves, blind);
@@ -226,27 +244,81 @@ impl Blinds {
                 // Already there: halt the move heading elsewhere. (A `stop` to a
                 // blind at rest would send it to its "my" position instead.)
                 if moves.running[blind.index()].is_some() {
-                    self.send(blind.channel(), Button::Stop).await?;
+                    self.send_motion(&mut moves, blind.channel(), Button::Stop).await?;
                     moves.cancel(blind);
                 }
-                self.update(|blinds| blinds[blind.index()] = Position::at(to));
+                self.settle(&moves, |blinds| blinds[blind.index()] = Position::at(to));
             } else {
                 plan.push((blind, to, Direction::toward(here, to)));
             }
         }
         match plan.as_slice() {
             [(_, _, first), ..] if plan.len() == 4 && plan.iter().all(|p| p.2 == *first) => {
-                self.send(Channel::All, first.button()).await?;
-                for (blind, to, direction) in plan {
-                    self.start(&mut moves, blind, to, direction, Channel::All)?;
-                }
+                let direction = *first;
+                let targets = plan.into_iter().map(|(b, to, _)| (b, to));
+                self.drive(&mut moves, Channel::All, direction, targets).await?;
             }
             _ => {
                 for (blind, to, direction) in plan {
-                    self.send(blind.channel(), direction.button()).await?;
-                    self.start(&mut moves, blind, to, direction, blind.channel())?;
+                    self.drive(&mut moves, blind.channel(), direction, [(blind, to)]).await?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    // An ambiguous press invalidates old timers: a later Stop could recall
+    // "my" if the motor already stopped. A pre-transmit error leaves them intact.
+    async fn send_motion(&self, moves: &mut Moves, channel: Channel, button: Button) -> Result<()> {
+        let result = self.send(channel, button).await;
+        if let Err(error) = &result {
+            if error.is::<DeliveryUnknown>() {
+                self.invalidate(moves, channel);
+            } else if button != Button::Stop {
+                // Undo the write-ahead flag when no direction frame went out.
+                self.save_positions(self.pending(moves));
+            }
+        }
+        result
+    }
+
+    fn invalidate(&self, moves: &mut Moves, channel: Channel) {
+        for &b in channel.blinds() {
+            moves.cancel(b);
+            moves.timed_stop[b.index()] = None;
+        }
+        self.state.send_modify(|s| {
+            for b in channel.blinds() {
+                let i = b.index();
+                s.health.uncertain[i] = true;
+                s.blinds[i] = Position::at(s.blinds[i].current);
+            }
+        });
+        self.save_positions(self.pending(moves));
+    }
+
+    // Persist before sending: a crash during transmission is ambiguous too.
+    async fn drive(
+        self: &Arc<Self>,
+        moves: &mut Moves,
+        channel: Channel,
+        direction: Direction,
+        targets: impl IntoIterator<Item = (Blind, Percent)>,
+    ) -> Result<()> {
+        let before = self.snapshot();
+        let mut pending = self.pending(moves);
+        for b in channel.blinds() {
+            pending[b.index()] = true;
+        }
+        self.save_positions(pending);
+        self.send_motion(moves, channel, direction.button()).await?;
+        for (blind, to) in targets {
+            self.start(moves, blind, to, direction, channel)?;
+        }
+        // End-stop presses can finish immediately, and retargeting can change the estimate.
+        let after = self.pending(moves);
+        if pending != after || before.blinds.map(|p| p.current) != self.snapshot().blinds.map(|p| p.current) {
+            self.save_positions(after);
         }
         Ok(())
     }
@@ -268,16 +340,23 @@ impl Blinds {
             Direction::Down => from.min(to),
         };
         moves.cancel(blind);
-        if from == to && to == direction.end() {
+        let recalibrating = self.snapshot().health.uncertain[blind.index()] && to == direction.end();
+        if from == to && to == direction.end() && !recalibrating {
             self.update(|blinds| blinds[blind.index()] = Position::at(to));
             return Ok(());
         }
         let tasks = moves.tasks()?;
         while tasks.try_join_next().is_some() {}
         self.update(|blinds| blinds[blind.index()] = Position { current: from, target: to });
-        // Only an end stop halts on its own. Keep a timer even at zero
-        // distance so the normal stop, batching and failure paths still run.
-        let delay = if from == to { Duration::ZERO } else { self.timings[blind.index()].travel(from, to) };
+        let timing = self.timings[blind.index()];
+        let delay = if recalibrating {
+            timing.full_travel(to == Percent::OPEN)
+        } else if from == to {
+            // An interior target crossed during transmission still needs its stop.
+            Duration::ZERO
+        } else {
+            timing.travel(from, to)
+        };
         let this = Arc::clone(self);
         let task = tasks.spawn(async move {
             tokio::time::sleep(delay).await;
@@ -307,9 +386,12 @@ impl Blinds {
                 ending.extend(Blind::EVERY.into_iter().filter_map(|b| Some((b, moves.cancel(b)?))));
             }
             let channel = if ending.len() == 4 { Channel::All } else { blind.channel() };
-            if let Err(e) = self.send(channel, Button::Stop).await {
-                // The motors run on to their end stops.
+            tracing::info!(%channel, late_ms = done.deadline.elapsed().as_millis(), "timed stop");
+            if let Err(e) = self.send_motion(&mut moves, channel, Button::Stop).await {
                 tracing::warn!("failed to stop {channel}: {e:#}");
+                if e.is::<DeliveryUnknown>() {
+                    return;
+                }
                 for (_, m) in &mut ending {
                     m.to = m.direction.end();
                 }
@@ -319,7 +401,10 @@ impl Blinds {
                 }
             }
         }
-        self.update(|blinds| {
+        if !interior(&done.travel) && self.snapshot().health.uncertain[blind.index()] {
+            self.state.send_modify(|s| s.health.uncertain[blind.index()] = false);
+        }
+        self.settle(&moves, |blinds| {
             for (b, m) in &ending {
                 blinds[b.index()] = Position::at(m.to);
             }
@@ -330,6 +415,7 @@ impl Blinds {
     /// moves, so a restart mid-move still sends the final `stop` and saves the
     /// result. Returns whether all finished; see [`Blinds::abandon_moves`].
     pub async fn finish_moves(&self, grace: Duration) -> bool {
+        self.state.send_modify(|s| s.health.draining = true);
         let tasks = self.moves.lock().await.tasks.take();
         let mut tasks = tasks.unwrap_or_default();
         tokio::time::timeout(grace, async { while tasks.join_next().await.is_some() {} }).await.is_ok()
@@ -340,7 +426,7 @@ impl Blinds {
     pub async fn abandon_moves(&self) {
         let mut moves = self.moves.lock().await;
         let left: Vec<_> = Blind::EVERY.into_iter().filter_map(|b| Some((b, moves.cancel(b)?))).collect();
-        self.update(|blinds| {
+        self.settle(&moves, |blinds| {
             for (b, m) in &left {
                 blinds[b.index()] = Position::at(m.direction.end());
             }
@@ -349,35 +435,47 @@ impl Blinds {
 
     async fn send(&self, channel: Channel, button: Button) -> Result<()> {
         let radio = Arc::clone(&self.radio);
-        tokio::task::spawn_blocking(move || {
+        let started = Instant::now();
+        let result = tokio::task::spawn_blocking(move || {
             radio.lock().map_err(|_| anyhow!("radio mutex poisoned"))?.send(channel, button)
         })
         .await
-        .context("radio task panicked")?
-        .with_context(|| format!("sending {button:?} on {channel}"))
+        .context("radio task panicked")
+        .and_then(std::convert::identity)
+        .with_context(|| format!("sending {button:?} on {channel}"));
+        tracing::info!(%channel, ?button, elapsed_ms = started.elapsed().as_millis(), success = result.is_ok(), "radio command");
+        self.state.send_if_modified(|s| {
+            s.health.send_failures += u64::from(result.is_err());
+            s.health.last_send_ok.replace(result.is_ok()) != Some(result.is_ok()) || result.is_err()
+        });
+        result
     }
 
-    /// Edit positions, publish if anything changed, and save new currents.
+    fn pending(&self, moves: &Moves) -> [bool; 4] {
+        let uncertain = self.snapshot().health.uncertain;
+        std::array::from_fn(|i| uncertain[i] || moves.running[i].is_some())
+    }
+
+    fn save_positions(&self, pending: [bool; 4]) {
+        let result = positions::save(&self.positions_file, self.snapshot().blinds, pending);
+        let failed = result.is_err();
+        if let Err(e) = result {
+            tracing::warn!("failed to persist movement state: {e:#}");
+        }
+        self.state.send_if_modified(|s| std::mem::replace(&mut s.health.storage_error, failed) != failed);
+    }
+
+    fn settle(&self, moves: &Moves, edit: impl FnOnce(&mut [Position; 4])) {
+        self.update(edit);
+        self.save_positions(self.pending(moves));
+    }
+
     fn update(&self, edit: impl FnOnce(&mut [Position; 4])) {
-        let mut moved = None;
         self.state.send_if_modified(|s| {
             let before = s.blinds;
             edit(&mut s.blinds);
-            if before.map(|p| p.current) != s.blinds.map(|p| p.current) {
-                moved = Some(s.blinds);
-            }
             before != s.blinds
         });
-        if let Some(blinds) = moved {
-            let saved: BTreeMap<String, u8> =
-                Blind::EVERY.iter().map(|b| ((b.number() + 1).to_string(), blinds[b.index()].current.get())).collect();
-            let result = serde_json::to_vec_pretty(&saved)
-                .map_err(anyhow::Error::from)
-                .and_then(|bytes| config::write_atomic(&self.positions_file, &bytes, 0o600));
-            if let Err(e) = result {
-                tracing::warn!("failed to save positions: {e:#}");
-            }
-        }
     }
 
     #[cfg(test)]
@@ -616,6 +714,85 @@ mod tests {
         assert_eq!(b.snapshot().blinds[3], Position::at(p(0)));
     }
     #[tokio::test(start_paused = true)]
+    async fn interrupted_group_recovers_only_after_full_travel() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = blinds(&dir);
+        original.handle(target(40, Channel::All)).await.unwrap();
+        original.moves.lock().await.tasks.take(); // simulate losing the timers
+        let b = blinds(&dir);
+        assert_eq!(b.snapshot().health.uncertain, [true; 4]);
+        assert_eq!(b.snapshot().health.last_send_ok, None);
+        // The last saved estimate is already open. Still send and wait the full stroke.
+        b.handle(target(100, Channel::L2)).await.unwrap();
+        b.handle(target(100, Channel::L2)).await.unwrap();
+        assert_eq!(b.next_code(Channel::L2), 2);
+        tokio::time::advance(Duration::from_secs(9)).await;
+        assert!(b.snapshot().health.uncertain[1]);
+        assert!(b.finish_moves(Duration::from_secs(15)).await);
+        let restored = blinds(&dir);
+        assert_eq!(restored.snapshot().health.uncertain, [true, false, true, true]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn manual_stop_keeps_partial_targets_blocked_until_recalibration() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("positions.json"),
+            r#"{
+            "2":{"position":200,"uncertain":false},
+            "3":{"position":35,"uncertain":false},
+            "4":{"position":20,"uncertain":false},
+            "5":{"position":0,"uncertain":false}
+        }"#,
+        )
+        .unwrap();
+        let b = blinds(&dir);
+        assert_eq!(b.snapshot().health.uncertain, [true, false, false, false]);
+        assert_eq!(b.snapshot().blind(Blind::B2), Position::at(p(35)));
+        b.handle(target(0, Channel::L1)).await.unwrap();
+        b.handle(Request::Stop { channel: Some(Channel::L1) }).await.unwrap();
+        assert!(b.handle(target(60, Channel::L1)).await.is_err());
+        assert!(b.handle(target(60, Channel::All)).await.is_err());
+        assert_eq!(b.next_code(Channel::L1), 3);
+        assert_eq!(b.next_code(Channel::L2), 1);
+        assert!(b.finish_moves(Duration::from_secs(20)).await);
+        let restored = blinds(&dir);
+        assert!(restored.snapshot().health.uncertain[0]);
+        assert_eq!(restored.snapshot().blind(Blind::B1), Position::at(p(100)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clean_moves_and_repeated_endpoints_leave_no_uncertainty() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = blinds(&dir);
+        b.handle(Request::Up { channel: Some(Channel::All) }).await.unwrap();
+        assert_eq!(blinds(&dir).snapshot().health.uncertain, [false; 4]);
+        b.handle(target(40, Channel::L1)).await.unwrap();
+        b.handle(target(70, Channel::L3)).await.unwrap();
+        assert!(b.finish_moves(Duration::from_secs(15)).await);
+        let restored = blinds(&dir);
+        assert_eq!(restored.snapshot().health.uncertain, [false; 4]);
+        assert_eq!(restored.snapshot().blind(Blind::B1), Position::at(p(40)));
+        assert_eq!(restored.snapshot().blind(Blind::B3), Position::at(p(70)));
+    }
+
+    #[tokio::test]
+    async fn failed_position_write_degrades_health_without_disabling_the_remote() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = blinds(&dir);
+        let path = dir.path().join("positions.json");
+        std::fs::create_dir(&path).unwrap();
+        b.handle(target(0, Channel::L1)).await.unwrap();
+        assert!(b.snapshot().health.storage_error);
+        assert_eq!(b.next_code(Channel::L1), 2);
+        b.handle(Request::Stop { channel: Some(Channel::L1) }).await.unwrap();
+        assert_eq!(b.next_code(Channel::L1), 3);
+        std::fs::remove_dir(path).unwrap();
+        b.handle(Request::Stop { channel: Some(Channel::L1) }).await.unwrap();
+        assert!(!b.snapshot().health.storage_error);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn separate_remotes_keep_their_own_stops() {
         let dir = tempfile::tempdir().unwrap();
         let b = blinds(&dir);
@@ -641,5 +818,24 @@ mod tests {
         tokio::time::advance(STOP_BATCH).await;
         b.handle(stop).await.unwrap();
         assert_eq!(b.next_code(Channel::L1), 4);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn ambiguous_delivery_cancels_stale_stops_and_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = blinds(&dir);
+        b.handle(target(50, Channel::L1)).await.unwrap();
+        {
+            let mut moves = b.moves.lock().await;
+            b.invalidate(&mut moves, Channel::L1);
+        }
+        assert!(b.finish_moves(Duration::from_secs(15)).await);
+        assert_eq!(b.next_code(Channel::L1), 2); // only the initial Down
+        let restored = blinds(&dir);
+        assert_eq!(restored.snapshot().health.uncertain, [true, false, false, false]);
+        assert!(restored.handle(target(75, Channel::L1)).await.is_err());
+        restored.handle(target(0, Channel::L1)).await.unwrap();
+        restored.handle(target(100, Channel::L1)).await.unwrap();
+        assert!(restored.finish_moves(Duration::from_secs(15)).await);
+        assert!(!restored.snapshot().health.uncertain[0]);
     }
 }

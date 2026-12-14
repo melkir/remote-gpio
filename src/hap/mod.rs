@@ -325,7 +325,11 @@ mod tests {
 
     fn snapshot(current: u8, target: u8) -> Snapshot {
         let (current, target) = (current.try_into().unwrap(), target.try_into().unwrap());
-        Snapshot { selected: Channel::L1, blinds: [Position { current, target }; 4] }
+        Snapshot {
+            selected: Channel::L1,
+            health: crate::blinds::Health::default(),
+            blinds: [Position { current, target }; 4],
+        }
     }
 
     #[test]

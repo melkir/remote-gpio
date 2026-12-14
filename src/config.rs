@@ -179,6 +179,11 @@ impl Timing {
         }
     }
 
+    /// Allow the entire stroke, including slack, when the starting point is unknown.
+    pub fn full_travel(self, opening: bool) -> Duration {
+        Duration::from_millis(if opening { self.open_ms } else { self.close_ms })
+    }
+
     /// How long to drive from `from` to `to`.
     pub fn travel(self, from: Percent, to: Percent) -> Duration {
         let (_, visible) = self.spans(from, to);
