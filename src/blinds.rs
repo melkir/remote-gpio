@@ -3,7 +3,6 @@
 //! means 100, `down` means 0, and a target in between is reached by driving
 //! for a proportional time, then sending `stop`.
 
-use crate::positions::Positions;
 use anyhow::{anyhow, Context, Result};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -14,6 +13,7 @@ use tokio::time::Instant;
 
 use crate::config::Timing;
 use crate::model::{Blind, Button, Channel, Percent, Request};
+use crate::positions;
 use crate::rts::Transmitter;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -66,7 +66,7 @@ pub struct Blinds {
     state: watch::Sender<Snapshot>,
     /// Held for the whole of every operation, so commands never interleave.
     moves: Mutex<Moves>,
-    positions: Positions,
+    positions_file: PathBuf,
 }
 
 /// Simultaneous interior stops closer together than about one transmission
@@ -110,15 +110,14 @@ impl Moves {
 
 impl Blinds {
     pub fn new(radio: Transmitter, timings: [Timing; 4], positions_file: PathBuf) -> Arc<Self> {
-        let positions = Positions::new(positions_file);
-        let (blinds, uncertain) = positions.load();
+        let (blinds, uncertain) = positions::load(&positions_file);
         let health = Health { uncertain, ..Health::default() };
         Arc::new(Self {
             radio: Arc::new(StdMutex::new(radio)),
             timings,
             state: watch::Sender::new(Snapshot { selected: Channel::L1, blinds, health }),
             moves: Mutex::default(),
-            positions,
+            positions_file,
         })
     }
 
@@ -261,10 +260,7 @@ impl Blinds {
         for b in channel.blinds() {
             pending[b.index()] = true;
         }
-        // Keep the remote usable on a storage fault. Never clear an earlier
-        // marker until a failed estimate write has been retried.
-        let checkpoint = if before.health.storage_error { self.positions.save(before.blinds) } else { Ok(()) };
-        self.record_storage(checkpoint.and_then(|()| self.positions.mark(pending)));
+        self.save_positions(pending);
         if let Err(e) = self.send(channel, direction.button()).await {
             self.state.send_modify(|s| {
                 for b in channel.blinds() {
@@ -276,14 +272,10 @@ impl Blinds {
         for (blind, to) in targets {
             self.start(moves, blind, to, direction)?;
         }
-        // A button press at an end stop may have no timer to clear its marker.
-        if pending != self.pending(moves) {
-            self.save_settled(moves);
-        } else if before.blinds.map(|p| p.current) != self.snapshot().blinds.map(|p| p.current) {
-            let result = self.positions.save(self.snapshot().blinds);
-            if result.is_err() {
-                self.record_storage(result);
-            }
+        // End-stop presses can finish immediately, and retargeting can change the estimate.
+        let after = self.pending(moves);
+        if pending != after || before.blinds.map(|p| p.current) != self.snapshot().blinds.map(|p| p.current) {
+            self.save_positions(after);
         }
         Ok(())
     }
@@ -410,7 +402,8 @@ impl Blinds {
         std::array::from_fn(|i| uncertain[i] || moves.running[i].is_some())
     }
 
-    fn record_storage(&self, result: Result<()>) {
+    fn save_positions(&self, pending: [bool; 4]) {
+        let result = positions::save(&self.positions_file, self.snapshot().blinds, pending);
         let failed = result.is_err();
         if let Err(e) = result {
             tracing::warn!("failed to persist movement state: {e:#}");
@@ -420,13 +413,7 @@ impl Blinds {
 
     fn settle(&self, moves: &Moves, edit: impl FnOnce(&mut [Position; 4])) {
         self.update(edit);
-        self.save_settled(moves);
-    }
-
-    fn save_settled(&self, moves: &Moves) {
-        let result =
-            self.positions.save(self.snapshot().blinds).and_then(|()| self.positions.mark(self.pending(moves)));
-        self.record_storage(result);
+        self.save_positions(self.pending(moves));
     }
 
     fn update(&self, edit: impl FnOnce(&mut [Position; 4])) {
@@ -695,7 +682,16 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn partial_moves_and_manual_stops_preserve_uncertainty() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("positions.json"), r#"{"2":200,"3":35,"4":20,"5":0}"#).unwrap();
+        std::fs::write(
+            dir.path().join("positions.json"),
+            r#"{
+            "2":{"position":200,"uncertain":false},
+            "3":{"position":35,"uncertain":false},
+            "4":{"position":20,"uncertain":false},
+            "5":{"position":0,"uncertain":false}
+        }"#,
+        )
+        .unwrap();
         let b = blinds(&dir);
         assert_eq!(b.snapshot().health.uncertain, [true, false, false, false]);
         assert_eq!(b.snapshot().blind(Blind::B2), Position::at(p(35)));
@@ -709,7 +705,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn clean_moves_and_repeated_endpoints_leave_no_markers() {
+    async fn clean_moves_and_repeated_endpoints_leave_no_uncertainty() {
         let dir = tempfile::tempdir().unwrap();
         let b = blinds(&dir);
         b.handle(Request::Up { channel: Some(Channel::All) }).await.unwrap();
@@ -724,10 +720,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_marker_write_degrades_health_without_disabling_the_remote() {
+    async fn failed_position_write_degrades_health_without_disabling_the_remote() {
         let dir = tempfile::tempdir().unwrap();
         let b = blinds(&dir);
-        let path = dir.path().join("motion.json");
+        let path = dir.path().join("positions.json");
         std::fs::create_dir(&path).unwrap();
         b.handle(target(0, Channel::L1)).await.unwrap();
         assert!(b.snapshot().health.storage_error);

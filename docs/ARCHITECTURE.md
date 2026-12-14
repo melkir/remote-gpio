@@ -99,6 +99,7 @@ sequenceDiagram
   participant W as Snapshot watch
 
   C->>B: target 50 on L2
+  B->>B: save L2 as uncertain in positions.json
   B->>T: Down on L2
   B->>W: L2 target = 50 (closing)
   B-->>C: OK
@@ -117,11 +118,10 @@ State lives in `$STATE_DIRECTORY` (systemd `StateDirectory=somfy`), else `SOMFY_
 | File             | Owner         | Contents                                                                     |
 | ---------------- | ------------- | ---------------------------------------------------------------------------- |
 | `rts.json`       | `rts.rs`      | Per-channel remote ID and rolling-code reserve ([RTS_DRIVER.md](RTS_DRIVER.md#rolling-codes)). |
-| `motion.json`    | `positions.rs` | Four flags in L1–L4 order covering ongoing moves and uncertain estimates. |
-| `positions.json` | `positions.rs`   | Last estimated position per blind, keyed `"2"`–`"5"` (HomeKit aids).         |
+| `positions.json` | `positions.rs` | Estimate and recovery flag per HomeKit aid, e.g. `"2": {"position": 75, "uncertain": true}`. |
 | `hap.json`       | `hap/state.rs`| HomeKit identity and pairings ([HAP.md](HAP.md#persistent-state)).           |
 
-Before a direction frame, the controller saves motion flags for the affected channels alongside any existing moves or uncertainty. On completion it saves estimates before clearing flags. A crash between writes can conservatively flag a completed move. Missing files are normal on first use or upgrade. Invalid state is logged and affected estimates are flagged. Persisted positions are never replayed to the radio on startup.
+Before transmitting a direction, the controller atomically saves all four estimates with `uncertain` set for each active, newly requested or previously uncertain blind. On completion it saves the updated position and flag together. Startup never sends a command. Missing files are normal on first use. Invalid entries, including the previous numeric format, default to 100% and remain uncertain until a full trip to an end stop.
 
 ## Deployment
 

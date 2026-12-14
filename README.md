@@ -39,6 +39,8 @@ Run `curl -sS http://127.0.0.1:5002/health` on the Pi. This reads controller sta
 
 ### Upgrade
 
+The new `positions.json` format resets older numeric estimates to 100% and marks them uncertain. After upgrading, fully open or close each blind once. Radio and HomeKit pairings are unaffected.
+
 ```bash
 sudo somfy upgrade
 ```
