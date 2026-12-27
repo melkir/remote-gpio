@@ -4,7 +4,7 @@
 use anyhow::Result;
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{State, WebSocketUpgrade};
-use axum::http::{header, StatusCode, Uri};
+use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -26,10 +26,7 @@ fn router(blinds: Arc<Blinds>) -> Router {
         .route("/health", get(health))
         .route("/events", get(events))
         .route("/command", post(command))
-        .route(
-            "/ws",
-            get(|ws: WebSocketUpgrade, State(b): State<Arc<Blinds>>| async move { ws.on_upgrade(|s| socket(s, b)) }),
-        )
+        .route("/ws", get(upgrade))
         .fallback(assets)
         .with_state(blinds)
 }
@@ -95,6 +92,22 @@ fn selections(mut rx: watch::Receiver<Snapshot>) -> impl Stream<Item = Channel> 
 async fn events(State(blinds): State<Arc<Blinds>>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let stream = selections(blinds.subscribe()).map(|c| Ok(Event::default().event("selection").data(c.as_str())));
     Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+/// Browsers let any website open a WebSocket here with the user's cookies, and
+/// say which one in `Origin`. Other clients send none.
+fn same_origin(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN) else { return true };
+    let host = origin.to_str().ok().and_then(|o| o.split_once("://")).map(|(_, host)| host.as_bytes());
+    host.is_some_and(|o| headers.get(header::HOST).is_some_and(|h| o.eq_ignore_ascii_case(h.as_bytes())))
+}
+
+async fn upgrade(State(blinds): State<Arc<Blinds>>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
+    if !same_origin(&headers) {
+        tracing::warn!(origin = ?headers.get(header::ORIGIN), host = ?headers.get(header::HOST), "refused cross-site WebSocket");
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    ws.on_upgrade(|s| socket(s, blinds))
 }
 
 /// Bidirectional API for non-browser clients: pushes the selection as text,
@@ -211,6 +224,28 @@ mod tests {
         assert_eq!(recovered["last_send_ok"], true);
         assert!(b.finish_moves(Duration::from_secs(1)).await);
         assert_eq!(probe().await.0, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn websocket_refuses_other_websites() {
+        use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Error};
+        let dir = tempfile::tempdir().unwrap();
+        let radio = Transmitter::open_fake(dir.path().join("rts.json")).unwrap();
+        let blinds = Blinds::new(radio, [Timing::default(); 4], dir.path().join("positions.json"));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router(blinds)).await.unwrap() });
+        let connect = |origin: String| async move {
+            let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
+            request.headers_mut().insert(header::ORIGIN, origin.parse().unwrap());
+            connect_async(request).await
+        };
+        assert!(connect(format!("http://{addr}")).await.is_ok());
+        for origin in ["https://evil.example".to_owned(), format!("http://{addr}.evil.example"), "null".to_owned()] {
+            let Err(Error::Http(response)) = connect(origin).await else { panic!("accepted") };
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        server.abort();
     }
 
     #[tokio::test]

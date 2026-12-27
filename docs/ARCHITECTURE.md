@@ -77,7 +77,7 @@ Example: `{"command":"target","channel":"L2","value":50}`, or from the CLI `somf
 | `GET /health`   | Passive controller snapshot with readiness, transmission history, storage status and uncertain channels. See [operator notes](../README.md#health-and-recovery). |
 | `GET /channel`  | Selected channel as plain text.                                                                                           |
 | `GET /events`   | SSE `selection` events: the current channel on connect, then each change.                                                 |
-| `GET /ws`       | Pushes the selected channel as text; processes `Request` JSON frames in order per connection. Invalid or failed commands send best-effort errors via a bounded queue, formatted as `{"error":"…"}` to the sender. Pings every 30 s. |
+| `GET /ws`       | Pushes the selected channel as text; processes `Request` JSON frames in order per connection. Invalid or failed commands send best-effort errors via a bounded queue, formatted as `{"error":"…"}` to the sender. Pings every 30 s. A browser `Origin` that does not match `Host` gets 403; a reverse proxy must keep the original `Host`. |
 | fallback        | Embedded PWA (`app/dist`, via rust-embed). In development, use the Vite dev server on port 5173, which proxies the API.   |
 
 ## Controller
