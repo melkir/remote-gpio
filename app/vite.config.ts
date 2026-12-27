@@ -35,8 +35,8 @@ export default defineConfig({
         navigateFallbackDenylist: [/^\/health/, /^\/events/, /^\/ws/, /^\/command/, /^\/channel/],
       },
       manifest: {
-        theme_color: '#0F172A',
-        background_color: '#030711',
+        theme_color: '#0a0a0a',
+        background_color: '#0a0a0a',
         display: 'fullscreen',
         orientation: 'portrait',
         scope: '/',

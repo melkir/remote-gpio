@@ -15,7 +15,7 @@ export function Button({ variant, className, ...props }: Props) {
     <button
       type="button"
       className={cn(
-        'inline-flex shrink-0 items-center justify-center rounded-full outline-none transition-all focus-visible:ring-[3px] focus-visible:ring-ring/50 active:scale-95 disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0',
+        'inline-flex shrink-0 touch-manipulation items-center justify-center rounded-full outline-none select-none transition-all focus-visible:ring-[3px] focus-visible:ring-ring active:scale-95 disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0',
         VARIANTS[variant],
         className,
       )}

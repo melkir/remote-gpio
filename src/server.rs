@@ -153,12 +153,19 @@ async fn receive_commands(
 struct Assets;
 
 /// Release builds embed `app/dist`; in debug builds use the Vite dev server
-/// (port 5173), which proxies the API here.
+/// (port 5173), which proxies the API here. Names under `assets/` carry a
+/// content hash, so they cache forever and a stale one is a 404, not the page.
 async fn assets(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
     let file = Assets::get(if path.is_empty() { "index.html" } else { path });
+    let hashed = path.starts_with("assets/");
+    if hashed && file.is_none() {
+        return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response();
+    }
+    let cache = if hashed { "public, max-age=31536000, immutable" } else { "no-cache" };
     match file.or_else(|| Assets::get("index.html")) {
-        Some(file) => ([(header::CONTENT_TYPE, file.metadata.mimetype().to_owned())], file.data).into_response(),
+        Some(file) => ([(header::CONTENT_TYPE, file.metadata.mimetype()), (header::CACHE_CONTROL, cache)], file.data)
+            .into_response(),
         None => (StatusCode::NOT_FOUND, "no frontend embedded; run `bun --cwd=app run dev`").into_response(),
     }
 }
@@ -204,6 +211,13 @@ mod tests {
         assert_eq!(recovered["last_send_ok"], true);
         assert!(b.finish_moves(Duration::from_secs(1)).await);
         assert_eq!(probe().await.0, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn a_stale_hashed_asset_is_not_answered_with_the_page() {
+        let response = assets(Uri::from_static("/assets/index-old.js")).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     }
 
     #[tokio::test]

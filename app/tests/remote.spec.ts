@@ -170,3 +170,30 @@ test('closed stream stays red, announces failures and retries automatically', as
     'true',
   );
 });
+
+test('a cancelled touch on the cycle button does not select all', async ({ page }) => {
+  await page.clock.install();
+  const commands: unknown[] = [];
+  await page.route('**/command', (route) => {
+    commands.push(route.request().postDataJSON());
+    return route.fulfill({ status: 200 });
+  });
+  const cycle = page.getByRole('button', { name: /Cycle selection/ });
+  await cycle.dispatchEvent('touchstart');
+  await cycle.dispatchEvent('touchcancel');
+  await page.clock.fastForward(1000);
+  await cycle.click();
+  await expect.poll(() => commands).toEqual([{ command: 'select' }]);
+});
+
+for (const [width, height] of [
+  [320, 568],
+  [667, 375],
+] as const) {
+  test(`every control fits a ${width}x${height} screen`, async ({ page }) => {
+    await page.setViewportSize({ width, height });
+    const buttons = await page.getByRole('button').all();
+    expect(buttons).toHaveLength(8);
+    for (const button of buttons) await expect(button).toBeInViewport({ ratio: 1 });
+  });
+}

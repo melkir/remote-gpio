@@ -66,7 +66,7 @@ export function App() {
   const lit = (channel: Channel) => selection === channel || selection === 'ALL';
 
   return (
-    <div className="flex min-h-screen flex-col items-center justify-evenly gap-4 pt-4">
+    <div className="flex min-h-dvh flex-col items-center justify-evenly gap-4 pt-4 short:flex-row short:flex-wrap short:justify-center short:gap-x-12">
       {/* Live regions announce text changes, not attribute changes. */}
       <div role="status" className={cn('absolute top-0 h-4 w-72 rounded-b-full', status.className)}>
         <span className="sr-only">{announcement}</span>
@@ -87,7 +87,7 @@ export function App() {
         </Button>
       ))}
 
-      <div className="flex flex-row items-center justify-center gap-12">
+      <div className="flex w-full max-w-84 items-center justify-between px-3 short:max-w-none short:justify-center short:gap-12">
         {BLINDS.map((channel) => (
           <Button
             key={channel}
@@ -136,6 +136,8 @@ function CycleButton({ select }: { select: (channel?: Channel) => void }) {
   return (
     <Button
       {...longPress}
+      // The hook ignores `touchcancel`: a scroll starting here would select ALL.
+      onTouchCancel={longPress.onTouchEnd}
       onClick={cycle}
       variant="outline"
       className="size-24"

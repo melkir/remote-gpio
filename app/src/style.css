@@ -7,6 +7,8 @@
 @source not './lib/cn-tables.ts';
 
 @custom-variant dark (&:is(.dark *));
+/* Phones on their side: too short to stack every control in one column. */
+@custom-variant short (@media (max-height: 500px));
 
 :root {
   --radius: 0.625rem;
@@ -129,6 +131,12 @@
   background: linear-gradient(-45deg, #ee7752, #e73c7e, #23a6d5, #23d5ab);
   background-size: 400% 400%;
   animation: gradient 15s ease infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bg-loading {
+    animation: none;
+  }
 }
 
 @keyframes gradient {
