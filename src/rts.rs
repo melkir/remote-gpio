@@ -244,7 +244,7 @@ impl Transmitter {
                     spi.write_all(command).context("configuring CC1101")?;
                 }
                 tracing::info!(spi = config.rts.spi_device, "CC1101 configured for 433.42 MHz OOK");
-                Radio::Hardware { spi, pi: connect_pigpio(gdo0)? }
+                Radio::Hardware { spi, pi: wait_for_pigpiod(gdo0)? }
             }
         };
         Ok(Self { codes, radio, gdo0 })
@@ -315,6 +315,26 @@ fn wait_for_wave(duration: Duration, mut busy: impl FnMut() -> Result<bool>) -> 
         std::thread::sleep(Duration::from_millis(5));
     }
     Ok(())
+}
+
+/// At boot pigpiod may still be starting. Waiting this long before giving up
+/// also keeps systemd's restarts below the unit's start limit (5 in 300 s).
+const PIGPIOD_STARTUP: Duration = Duration::from_secs(60);
+
+fn wait_for_pigpiod(gdo0: u8) -> Result<TcpStream> {
+    let deadline = Instant::now() + PIGPIOD_STARTUP;
+    let mut warned = false;
+    loop {
+        match connect_pigpio(gdo0) {
+            Err(e) if Instant::now() < deadline => {
+                if !std::mem::replace(&mut warned, true) {
+                    tracing::warn!("waiting for pigpiod: {e:#}");
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            result => return result,
+        }
+    }
 }
 
 fn connect_pigpio(gdo0: u8) -> Result<TcpStream> {

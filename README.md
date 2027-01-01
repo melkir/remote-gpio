@@ -34,7 +34,7 @@ Next steps:
 Run `curl -sS http://127.0.0.1:5002/health` on the Pi. This reads controller state without transmitting. HTTP 200 means ready. HTTP 503 indicates shutdown, a failed last transmission or a movement-state write error. Check `journalctl -u somfy` for command duration (`elapsed_ms`) and timed-stop delays (`late_ms`).
 
 - `last_send_ok` starts at `null`. A successful send clears a previous failure. `send_failures` counts failed sends since startup. The motors provide no acknowledgement.
-- `uncertain` lists channels whose position estimates may be stale after an interrupted move or invalid state. Startup never moves a blind. Partial targets for a listed blind are refused until it finishes a full open or close. Up, Down and Stop remain available. HomeKit still shows the last estimate.
+- `uncertain` lists channels whose position estimates may be stale after an interrupted move, invalid state, or a Stop pressed while the blind was at rest (motors take that as "go to my position"). Startup never moves a blind. Partial targets for a listed blind are refused until it finishes a full open or close. Up, Down and Stop remain available. HomeKit still shows the last estimate.
 - If `storage_error` is true, check free space and state directory permissions. The controller still attempts commands, but crash recovery may be incomplete until a successful checkpoint.
 
 ### Upgrade
@@ -45,7 +45,7 @@ The new `positions.json` format resets older numeric estimates to 100% and marks
 sudo somfy upgrade
 ```
 
-Pulls the latest stable release (`--nightly` for the moving build), verifies its SHA-256, checks that it runs, swaps the binary, then runs the new binary's `install` to apply its systemd unit and restart the service.
+Pulls the latest stable release (`--nightly` for the moving build), verifies its SHA-256, checks that it runs, swaps the binary, then runs the new binary's `install` to apply its systemd unit and restart the service. If the service is not healthy within 75 s, the previous binary is restored.
 
 ### Versioning
 

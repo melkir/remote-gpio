@@ -104,7 +104,7 @@ Each command is a 16-byte little-endian header (`cmd`, `p1`, `p2`, extension len
 
 ## Transmission Flow
 
-At startup with `driver = "rts"`: open spidev (mode 0, 4 MHz), strobe `SRES`, write the CC1101 register table, then connect to pigpiod.
+At startup with `driver = "rts"`: open spidev (mode 0, 4 MHz), strobe `SRES`, write the CC1101 register table, then connect to pigpiod, retrying for up to 60 s while it starts.
 
 ```text
 Transmitter::send(channel, button)

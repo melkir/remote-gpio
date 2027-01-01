@@ -63,12 +63,20 @@ const ENCRYPTED: u8 = 0x05;
 const STATE: u8 = 0x06;
 const ERROR: u8 = 0x07;
 const SIGNATURE: u8 = 0x0A;
+const PERMISSIONS: u8 = 0x0B;
+const SEPARATOR: u8 = 0xFF;
+
+/// The admin bit of `PERMISSIONS`.
+const ADMIN: u8 = 1;
+/// The least HAP allows an accessory to support.
+const MAX_PAIRINGS: usize = 16;
 
 /// TLV8 error codes, paired with the state byte (`M2`, `M4`, …) they answer.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Fail {
     Unknown = 1,
     Authentication = 2,
+    MaxPeers = 4,
     MaxTries = 5,
     Unavailable = 6,
 }
@@ -368,24 +376,73 @@ fn verify_m3(
 
 // --- Pairings management -----------------------------------------------------
 
-/// `POST /pairings`. Only removal is supported; the caller must be an admin.
+/// `POST /pairings`, for admin controllers: Home adds the people a home is
+/// shared with, lists them, and removes them. The returned flag is true when
+/// the reply claims a change, which must not be sent unless `state` is saved.
 pub fn pairings(body: &[u8], caller: Option<&str>, state: &mut HapState) -> (Vec<u8>, bool) {
+    const ADD: u8 = 3;
     const REMOVE: u8 = 4;
+    const LIST: u8 = 5;
     let Some(msg) = Tlv::parse(body) else { return (error(2, Fail::Unknown), false) };
     let admin = state.paired_controllers.iter().any(|p| Some(p.identifier.as_str()) == caller && p.admin);
     if !admin {
         return (error(2, Fail::Authentication), false);
     }
-    match (msg.get(METHOD), msg.get(IDENTIFIER)) {
-        (Some(&[REMOVE]), Some(id)) => {
+    match msg.get(METHOD) {
+        Some(&[ADD]) => match add_pairing(&msg, state) {
+            Ok(()) => (tlv(&[(STATE, &[2])]), true),
+            Err(fail) => (error(2, fail), false),
+        },
+        Some(&[REMOVE]) => {
+            let Some(id) = msg.get(IDENTIFIER) else { return (error(2, Fail::Unknown), false) };
             let id = String::from_utf8_lossy(id);
             state.paired_controllers.retain(|p| p.identifier != id);
             tracing::info!(removed = %id, "pairing removed");
+            // Without an admin nobody could manage or remove the others.
+            if !state.paired_controllers.iter().any(|p| p.admin) {
+                state.paired_controllers.clear();
+            }
             (tlv(&[(STATE, &[2])]), true)
         }
-        (Some(&[3 | 5]), _) => (error(2, Fail::Unavailable), false),
+        Some(&[LIST]) => (list_pairings(state), false),
         _ => (error(2, Fail::Unknown), false),
     }
+}
+
+/// Add a controller, or change the permissions of one already paired.
+fn add_pairing(msg: &Tlv, state: &mut HapState) -> Result<(), Fail> {
+    let id = msg.get(IDENTIFIER).ok_or(Fail::Unknown)?;
+    let public_key: [u8; 32] = msg.array(PUBLIC_KEY).ok_or(Fail::Unknown)?;
+    let [permissions] = msg.array(PERMISSIONS).ok_or(Fail::Unknown)?;
+    let admin = permissions & ADMIN != 0;
+    let identifier = String::from_utf8_lossy(id).into_owned();
+    let full = state.paired_controllers.len() >= MAX_PAIRINGS;
+    match state.paired_controllers.iter_mut().find(|p| p.identifier == identifier) {
+        Some(existing) if existing.public_key != public_key => return Err(Fail::Unknown),
+        Some(existing) => existing.admin = admin,
+        None if full => return Err(Fail::MaxPeers),
+        None => {
+            tracing::info!(controller = identifier, admin, "pairing added");
+            state.paired_controllers.push(Pairing { identifier, public_key, admin });
+        }
+    }
+    Ok(())
+}
+
+fn list_pairings(state: &HapState) -> Vec<u8> {
+    let mut out = tlv(&[(STATE, &[2])]);
+    for (i, p) in state.paired_controllers.iter().enumerate() {
+        if i > 0 {
+            out.extend(tlv(&[(SEPARATOR, &[])]));
+        }
+        let permissions = if p.admin { ADMIN } else { 0 };
+        out.extend(tlv(&[
+            (IDENTIFIER, p.identifier.as_bytes()),
+            (PUBLIC_KEY, &p.public_key),
+            (PERMISSIONS, &[permissions]),
+        ]));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -455,5 +512,55 @@ mod tests {
         });
         let body = tlv(&[(STATE, &[3]), (PUBLIC_KEY, &[1]), (PROOF, &[0])]);
         assert_eq!(setup(&mut session, &body, &mut state), (error(4, Fail::Unavailable), false));
+    }
+
+    #[test]
+    fn admins_add_list_and_remove_other_controllers() {
+        fn pairing(id: &str, admin: bool) -> Pairing {
+            Pairing { identifier: id.into(), public_key: [7; 32], admin }
+        }
+        fn add(id: &str, key: u8, permissions: u8) -> Vec<u8> {
+            let (id, key) = (id.as_bytes(), [key; 32]);
+            tlv(&[(STATE, &[1]), (METHOD, &[3]), (IDENTIFIER, id), (PUBLIC_KEY, &key), (PERMISSIONS, &[permissions])])
+        }
+        let ok = || (tlv(&[(STATE, &[2])]), true);
+        let refused = |fail| (error(2, fail), false);
+        let mut state = HapState::generate();
+        state.paired_controllers.push(pairing("owner", true));
+
+        assert_eq!(pairings(&add("guest", 7, 0), Some("owner"), &mut state), ok());
+        assert_eq!(state.paired_controllers, [pairing("owner", true), pairing("guest", false)]);
+        // Guests manage nothing, and a known identifier cannot change its key.
+        assert_eq!(pairings(&add("other", 7, 1), Some("guest"), &mut state), refused(Fail::Authentication));
+        assert_eq!(pairings(&add("guest", 8, 1), Some("owner"), &mut state), refused(Fail::Unknown));
+        assert_eq!(state.paired_controllers.len(), 2);
+
+        let (list, changed) = pairings(&tlv(&[(STATE, &[1]), (METHOD, &[5])]), Some("owner"), &mut state);
+        assert!(!changed);
+        let key = [7; 32];
+        let expected: [(u8, &[u8]); 8] = [
+            (STATE, &[2]),
+            (IDENTIFIER, b"owner"),
+            (PUBLIC_KEY, &key),
+            (PERMISSIONS, &[1]),
+            (SEPARATOR, &[]),
+            (IDENTIFIER, b"guest"),
+            (PUBLIC_KEY, &key),
+            (PERMISSIONS, &[0]),
+        ];
+        assert_eq!(list, tlv(&expected));
+
+        for i in state.paired_controllers.len()..MAX_PAIRINGS {
+            assert_eq!(pairings(&add(&i.to_string(), 7, 0), Some("owner"), &mut state), ok());
+        }
+        assert_eq!(pairings(&add("late", 7, 0), Some("owner"), &mut state), refused(Fail::MaxPeers));
+        // An existing controller can still be promoted or demoted when full.
+        assert_eq!(pairings(&add("guest", 7, 1), Some("owner"), &mut state), ok());
+        assert_eq!(pairings(&add("guest", 7, 0), Some("owner"), &mut state), ok());
+
+        // Removing the last admin unpairs the bridge.
+        let remove = tlv(&[(STATE, &[1]), (METHOD, &[4]), (IDENTIFIER, b"owner")]);
+        assert_eq!(pairings(&remove, Some("owner"), &mut state), ok());
+        assert!(!state.paired());
     }
 }

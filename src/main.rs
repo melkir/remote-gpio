@@ -102,10 +102,11 @@ async fn serve(config: Config) -> Result<()> {
     let homekit = config.homekit;
     let radio = tokio::task::spawn_blocking(move || rts::Transmitter::open(&config)).await??;
     let blinds = Blinds::new(radio, timings, config::state_dir().join("positions.json"));
-    let _mdns = homekit.then(|| hap::start(Arc::clone(&blinds))).transpose().unwrap_or_else(|e| {
-        tracing::warn!("HomeKit failed to start, continuing without it: {e:#}");
-        None
-    });
+    if homekit {
+        if let Err(e) = hap::start(Arc::clone(&blinds)) {
+            tracing::warn!("HomeKit failed to start, continuing without it: {e:#}");
+        }
+    }
 
     tokio::select! {
         result = server::serve(Arc::clone(&blinds)) => result,

@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
 use super::pairing::{self, hkdf, nonce, open, seal, Setup, Verified, Verify};
 use super::state::{self, HapState, PORT};
@@ -18,13 +19,27 @@ use crate::blinds::{Blinds, Snapshot};
 const FRAME: usize = 1024;
 const MAX_REQUEST: usize = 16 * FRAME;
 
+/// Anyone on the LAN can connect, so connections that have not completed
+/// pair-verify are limited in number and lifetime. Paired controllers are not.
+const MAX_UNVERIFIED: usize = 16;
+const UNVERIFIED_LIFETIME: Duration = Duration::from_secs(120);
+/// A peer that stops reading loses its connection after this long.
+const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
 struct Hap {
     state: Mutex<HapState>,
     path: PathBuf,
     blinds: Arc<Blinds>,
+    /// Whether any controller is paired, which the mDNS record must reflect.
+    paired: watch::Sender<bool>,
 }
 
 impl Hap {
+    fn new(state: HapState, path: PathBuf, blinds: Arc<Blinds>) -> Self {
+        let paired = watch::Sender::new(state.paired());
+        Self { state: Mutex::new(state), path, blinds, paired }
+    }
+
     fn state(&self) -> Result<MutexGuard<'_, HapState>> {
         self.state.lock().map_err(|_| anyhow::anyhow!("HAP state mutex poisoned"))
     }
@@ -45,20 +60,16 @@ impl Hap {
         if staged == *live {
             return Ok(reply);
         }
-        match staged.save(&self.path) {
-            Ok(()) => {
-                *live = staged;
-                Ok(reply)
-            }
-            Err(e) => {
-                tracing::error!("saving HomeKit state: {e:#}");
-                if must_persist {
-                    return Ok(failed());
-                }
-                *live = staged;
-                Ok(reply)
+        if let Err(e) = staged.save(&self.path) {
+            tracing::error!("saving HomeKit state: {e:#}");
+            if must_persist {
+                return Ok(failed());
             }
         }
+        let paired = staged.paired();
+        *live = staged;
+        self.paired.send_if_modified(|p| std::mem::replace(p, paired) != paired);
+        Ok(reply)
     }
 
     /// Whether `controller` is still paired (removed controllers lose their sessions).
@@ -67,24 +78,39 @@ impl Hap {
     }
 }
 
-/// Load the identity, advertise it, and serve HAP in the background. Keep the
-/// returned daemon alive for as long as HomeKit should stay visible.
-pub fn start(blinds: Arc<Blinds>) -> Result<mdns_sd::ServiceDaemon> {
+/// Load the identity, then advertise it and serve HAP in the background.
+pub fn start(blinds: Arc<Blinds>) -> Result<()> {
     let path = state::path();
     let state = HapState::load_or_init(&path)?;
     tracing::info!(code = state.display_code(), uri = state.setup_uri(), paired = state.paired(), "HomeKit");
-    let daemon = state::advertise(&state)?;
-    let hap = Arc::new(Hap { state: Mutex::new(state), path, blinds });
+    let daemon = mdns_sd::ServiceDaemon::new().context("creating mDNS daemon")?;
+    state::advertise(&daemon, &state)?;
+    let hap = Arc::new(Hap::new(state, path, blinds));
+    tokio::spawn(readvertise(daemon, Arc::clone(&hap), hap.paired.subscribe()));
     tokio::spawn(async move {
-        if let Err(e) = serve(hap).await {
+        let result = match TcpListener::bind(("0.0.0.0", PORT)).await {
+            Ok(listener) => serve(listener, hap).await,
+            Err(e) => Err(e.into()),
+        };
+        if let Err(e) = result {
             tracing::error!("HAP server stopped: {e:#}");
         }
     });
-    Ok(daemon)
+    Ok(())
 }
 
-async fn serve(hap: Arc<Hap>) -> Result<()> {
-    let listener = TcpListener::bind(("0.0.0.0", PORT)).await?;
+/// Home only offers bridges that advertise themselves as unpaired, so announce
+/// again whenever the first pairing is added or the last one removed.
+async fn readvertise(daemon: mdns_sd::ServiceDaemon, hap: Arc<Hap>, mut paired: watch::Receiver<bool>) {
+    while paired.changed().await.is_ok() {
+        if let Err(e) = hap.state().and_then(|state| state::advertise(&daemon, &state)) {
+            tracing::warn!("updating the HomeKit mDNS record: {e:#}");
+        }
+    }
+}
+
+async fn serve(listener: TcpListener, hap: Arc<Hap>) -> Result<()> {
+    let unverified = Arc::new(Semaphore::new(MAX_UNVERIFIED));
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -95,10 +121,14 @@ async fn serve(hap: Arc<Hap>) -> Result<()> {
                 continue;
             }
         };
+        let Ok(slot) = Arc::clone(&unverified).try_acquire_owned() else {
+            tracing::debug!("HAP connection {peer} refused: too many unverified connections");
+            continue;
+        };
         let _ = stream.set_nodelay(true);
         let hap = Arc::clone(&hap);
         tokio::spawn(async move {
-            if let Err(e) = Conn::new(stream).run(&hap).await {
+            if let Err(e) = Conn::new(stream, Some(slot)).run(&hap).await {
                 tracing::debug!("HAP connection {peer} closed: {e:#}");
             }
         });
@@ -116,6 +146,8 @@ struct Session {
 struct Conn {
     stream: TcpStream,
     session: Option<Session>,
+    /// This connection's share of [`MAX_UNVERIFIED`], given back by pair-verify.
+    slot: Option<OwnedSemaphorePermit>,
     /// Ciphertext not yet decrypted (encrypted connections only).
     sealed: Vec<u8>,
     /// Request bytes not yet parsed.
@@ -152,10 +184,11 @@ fn tlv8(body: &[u8]) -> Vec<u8> {
 }
 
 impl Conn {
-    fn new(stream: TcpStream) -> Self {
+    fn new(stream: TcpStream, slot: Option<OwnedSemaphorePermit>) -> Self {
         Self {
             stream,
             session: None,
+            slot,
             sealed: Vec::new(),
             plain: Vec::new(),
             setup: Setup::Idle,
@@ -168,8 +201,11 @@ impl Conn {
         let mut updates = hap.blinds.subscribe();
         let mut seen = *updates.borrow_and_update();
         let mut buf = [0u8; 4096];
+        let expiry = tokio::time::sleep(UNVERIFIED_LIFETIME);
+        tokio::pin!(expiry);
         loop {
             tokio::select! {
+                () = &mut expiry, if self.session.is_none() => bail!("not verified in time"),
                 read = self.stream.read(&mut buf) => {
                     let n = read?;
                     if n == 0 {
@@ -276,6 +312,7 @@ impl Conn {
             writes: 0,
             controller,
         });
+        self.slot = None;
         // Anything that arrived after the pair-verify request is already ciphertext.
         let early = std::mem::take(&mut self.plain);
         self.ingest(&early)
@@ -346,7 +383,9 @@ impl Conn {
                 out
             }
         };
-        Ok(self.stream.write_all(&bytes).await?)
+        Ok(tokio::time::timeout(SEND_TIMEOUT, self.stream.write_all(&bytes))
+            .await
+            .context("peer stopped reading")??)
     }
 }
 
@@ -368,10 +407,10 @@ mod tests {
             public_key: [0; 32],
             admin: true,
         });
-        let hap = Hap { state: Mutex::new(state), path: dir.path().join("hap.json"), blinds };
+        let hap = Hap::new(state, dir.path().join("hap.json"), blinds);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
-        let mut conn = Conn::new(listener.accept().await.unwrap().0);
+        let mut conn = Conn::new(listener.accept().await.unwrap().0, None);
         let shared = [7u8; 32];
         conn.encrypt(&shared, "phone".into()).unwrap();
         tokio::spawn(async move { conn.run(&hap).await });
@@ -411,14 +450,74 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let radio = Transmitter::open_fake(dir.path().join("rts.json")).unwrap();
         let blinds = Blinds::new(radio, [Timing::default(); 4], dir.path().join("positions.json"));
-        let hap = Hap { state: Mutex::new(HapState::generate()), path: dir.path().join("hap.json"), blinds };
+        let hap = Hap::new(HapState::generate(), dir.path().join("hap.json"), blinds);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
-        let conn = Conn::new(listener.accept().await.unwrap().0);
+        let conn = Conn::new(listener.accept().await.unwrap().0, None);
         let server = tokio::spawn(async move { conn.run(&hap).await });
         let request = format!("POST /pair-setup HTTP/1.1\r\nContent-Length: {}\r\n\r\nx", usize::MAX);
         client.write_all(request.as_bytes()).await.unwrap();
         let error = server.await.expect("connection task must not panic").unwrap_err();
         assert!(error.to_string().contains("request too large"), "{error:#}");
+    }
+
+    fn hap(dir: &tempfile::TempDir, state: HapState) -> Hap {
+        let radio = Transmitter::open_fake(dir.path().join("rts.json")).unwrap();
+        let blinds = Blinds::new(radio, [Timing::default(); 4], dir.path().join("positions.json"));
+        Hap::new(state, dir.path().join("hap.json"), blinds)
+    }
+
+    #[test]
+    fn only_the_first_and_last_pairing_change_the_advertisement() {
+        let dir = tempfile::tempdir().unwrap();
+        let hap = hap(&dir, HapState::generate());
+        let mut paired = hap.paired.subscribe();
+        let mut edit = |change: &dyn Fn(&mut HapState)| {
+            let edited = |s: &mut HapState| {
+                change(s);
+                (Vec::new(), true)
+            };
+            hap.transact(edited, Vec::new).unwrap();
+            let changed = paired.has_changed().unwrap();
+            (changed, *paired.borrow_and_update())
+        };
+        let add = |id: &'static str| {
+            move |s: &mut HapState| {
+                s.paired_controllers.push(state::Pairing { identifier: id.into(), public_key: [0; 32], admin: true });
+            }
+        };
+        assert_eq!(edit(&add("a")), (true, true));
+        assert_eq!(edit(&add("b")), (false, true));
+        assert_eq!(edit(&|s| s.paired_controllers.clear()), (true, false));
+    }
+
+    #[tokio::test]
+    async fn unverified_connections_are_capped_and_expire() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, Arc::new(hap(&dir, HapState::generate()))));
+        let started = tokio::time::Instant::now();
+        let mut held = Vec::new();
+        for _ in 0..MAX_UNVERIFIED {
+            held.push(TcpStream::connect(addr).await.unwrap());
+        }
+        let mut extra = TcpStream::connect(addr).await.unwrap();
+        assert_eq!(extra.read(&mut [0; 1]).await.unwrap(), 0);
+        // From here the clock jumps to the next timer whenever all is idle.
+        tokio::time::pause();
+        assert!(started.elapsed() < UNVERIFIED_LIFETIME);
+        for client in &mut held {
+            assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
+        }
+        assert!(started.elapsed() >= UNVERIFIED_LIFETIME);
+
+        tokio::time::resume();
+        // The expired connections gave their slots back.
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(b"GET /accessories HTTP/1.1\r\n\r\n").await.unwrap();
+        let mut reply = [0; 12];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"HTTP/1.1 401");
     }
 }

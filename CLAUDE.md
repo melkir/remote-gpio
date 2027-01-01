@@ -24,6 +24,7 @@ mise run radio-diff   # macOS: byte-compare radio output with v0.9.3 (hardware-p
 - `src/config.rs` — `Config` (TOML), travel-time math, `state_dir()`, `write_atomic()`.
 - `src/rts.rs` — frame encoding, waveform, rolling-code store (`rts.json`), CC1101 + pigpiod radio (`Transmitter`).
 - `src/blinds.rs` — `Blinds`: the controller. One tokio mutex serializes operations; one `watch<Snapshot>` publishes selection + positions; timed moves live in a `JoinSet`.
+- `src/positions.rs` — `positions.json`: saved estimates and their uncertainty flags.
 - `src/server.rs` — axum routes on `127.0.0.1:5002` and the embedded PWA.
 - `src/ops.rs` — install / upgrade / homekit / remote client.
 - `src/hap/` — HomeKit: `mod.rs` accessory database + characteristic reads/writes/events, `pairing.rs` TLV8/SRP/pair-setup/pair-verify, `server.rs` HAP TCP + encrypted framing, `state.rs` `hap.json` + setup code + mDNS.

@@ -48,6 +48,8 @@ SCRIPT = [
     ({"command": "prog_long", "channel": "ALL"}, 0),
     ({"command": "up", "channel": "ALL"}, 0),
     ({"command": "stop", "channel": "ALL"}, 0),
+    # The `stop`s above leave L3 uncertain; partial targets need a full trip first.
+    ({"command": "up", "channel": "L3"}, 10.5),
     # A timed move: `down`, then a `stop` on L3 after 5 s (blind at 100, 10 s travel).
     ({"command": "target", "channel": "L3", "value": 50}, 6.5),
 ]

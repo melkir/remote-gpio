@@ -122,9 +122,8 @@ pub fn qr(text: &str) -> Result<String> {
     Ok(code.render::<Dense1x2>().dark_color(Dense1x2::Light).light_color(Dense1x2::Dark).build())
 }
 
-/// Advertise `_hap._tcp`. Keep the daemon alive for as long as HomeKit runs.
-pub fn advertise(state: &HapState) -> Result<mdns_sd::ServiceDaemon> {
-    let daemon = mdns_sd::ServiceDaemon::new().context("creating mDNS daemon")?;
+/// Advertise `_hap._tcp`, replacing the record announced before, if any.
+pub fn advertise(daemon: &mdns_sd::ServiceDaemon, state: &HapState) -> Result<()> {
     let short: String = state.device_id.chars().filter(|c| *c != ':').take(6).collect();
     let instance = format!("Somfy {short}");
     let host = format!("somfy-{}.local.", short.to_lowercase());
@@ -148,7 +147,7 @@ pub fn advertise(state: &HapState) -> Result<mdns_sd::ServiceDaemon> {
         mdns_sd::ServiceInfo::new("_hap._tcp.local.", &instance, &host, &addr[..], PORT, props)?.enable_addr_auto();
     daemon.register(info).context("registering mDNS service")?;
     tracing::info!(instance, paired = state.paired(), "HomeKit advertised on port {PORT}");
-    Ok(daemon)
+    Ok(())
 }
 
 #[cfg(test)]

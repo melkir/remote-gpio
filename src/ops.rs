@@ -8,6 +8,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use crate::config::{self, Config, Driver};
 use crate::hap::state::{self as hap_state, HapState};
@@ -15,6 +16,8 @@ use crate::model::Request;
 use crate::server::ADDR;
 
 const BIN: &str = "/usr/local/bin/somfy";
+/// The binary `upgrade` replaced, for its rollback.
+const PREVIOUS_BIN: &str = "/usr/local/bin/.somfy.previous";
 const UNIT_PATH: &str = "/etc/systemd/system/somfy.service";
 const UNIT: &str = include_str!("../assets/somfy.service.tmpl");
 const PIGPIOD_OVERRIDE_PATH: &str = "/etc/systemd/system/pigpiod.service.d/somfy-localhost.conf";
@@ -119,7 +122,8 @@ struct Asset {
 
 /// Replace the binary with the latest stable (or nightly) release after
 /// checking its SHA-256 and that it runs, then let the new binary's `install`
-/// apply its own unit and restart.
+/// apply its own unit and restart. If the service does not become healthy, the
+/// previous binary and its unit are put back.
 pub async fn upgrade(config_path: &Path, nightly: bool) -> Result<()> {
     require_root()?;
     let client = reqwest::Client::builder().user_agent(concat!("somfy/", env!("CARGO_PKG_VERSION"))).build()?;
@@ -170,11 +174,44 @@ pub async fn upgrade(config_path: &Path, nightly: bool) -> Result<()> {
         let _ = fs::remove_file(staged);
         bail!("downloaded binary rejects this host or config: {}", String::from_utf8_lossy(&smoke.stderr).trim());
     }
-    fs::rename(staged, BIN)?;
     let config = config_path.to_str().context("config path is not UTF-8")?;
-    run(BIN, &["--config", config, "install"])?;
+    let previous = Path::new(PREVIOUS_BIN);
+    let replaced = Path::new(BIN).exists();
+    if replaced {
+        config::write_atomic(previous, &fs::read(BIN)?, 0o755).context("keeping the current binary")?;
+    }
+    fs::rename(staged, BIN)?;
+    if let Err(e) = restart_into_installed(config).await {
+        if !replaced {
+            return Err(e.context("the new release failed, and there is no previous binary to restore"));
+        }
+        println!("{} failed ({e:#}); restoring the previous binary", release.tag_name);
+        fs::rename(previous, BIN).context("restoring the previous binary")?;
+        restart_into_installed(config).await.context("restored the previous binary, but it is not healthy either")?;
+        return Err(e.context(format!("{} failed; the previous binary is running again", release.tag_name)));
+    }
     println!("upgraded to {} ({})", release.tag_name, String::from_utf8_lossy(&smoke.stdout).trim());
     Ok(())
+}
+
+/// Apply the unit of the binary now at [`BIN`], restart into it, and wait for
+/// it to answer. The wait outlasts the service's own wait for pigpiod.
+async fn restart_into_installed(config: &str) -> Result<()> {
+    run(BIN, &["--config", config, "install"])?;
+    wait_healthy(&format!("http://{}:{}/health", ADDR.0, ADDR.1), Duration::from_secs(75)).await
+}
+
+async fn wait_healthy(url: &str, patience: Duration) -> Result<()> {
+    let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build()?;
+    let deadline = Instant::now() + patience;
+    loop {
+        let result = client.get(url).send().await.and_then(reqwest::Response::error_for_status);
+        match result {
+            Ok(_) => return Ok(()),
+            Err(e) if Instant::now() >= deadline => return Err(e).context("the service did not become healthy"),
+            Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+        }
+    }
 }
 
 /// Print the pairing code and QR, optionally after generating a new identity
@@ -253,4 +290,31 @@ pub async fn remote(command: Remote) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Answers 503 to the first request and 200 to the second.
+    #[tokio::test]
+    async fn waits_until_the_service_is_healthy() {
+        #[expect(deprecated, reason = "same provider as main")]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/health", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for status in ["503 Service Unavailable", "200 OK"] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = stream.read(&mut [0; 1024]).await.unwrap();
+                let reply = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        wait_healthy(&url, Duration::from_secs(10)).await.unwrap();
+        server.await.unwrap();
+        // Nothing listens there any more.
+        assert!(wait_healthy(&url, Duration::ZERO).await.is_err());
+    }
 }

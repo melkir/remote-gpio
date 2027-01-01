@@ -163,6 +163,8 @@ impl Blinds {
 
     /// Send one button press and fold it into the position estimate: `up` and
     /// `down` become timed moves toward the end stop, `stop` freezes the estimate.
+    /// A blind already at rest takes `stop` as "go to my position", which is
+    /// unknown here, so its estimate becomes uncertain.
     async fn press(self: &Arc<Self>, channel: Channel, button: Button) -> Result<()> {
         let requested = Instant::now();
         let mut moves = self.moves.lock().await;
@@ -190,6 +192,13 @@ impl Blinds {
             return self.drive(&mut moves, channel, direction, targets).await;
         }
         self.send_motion(&mut moves, channel, button).await?;
+        self.state.send_if_modified(|s| {
+            let before = s.health.uncertain;
+            for b in channel.blinds() {
+                s.health.uncertain[b.index()] |= moves.running[b.index()].is_none();
+            }
+            before != s.health.uncertain
+        });
         let settled: Vec<_> = channel.blinds().iter().map(|&b| (b, self.estimate(&moves, b))).collect();
         for &(b, _) in &settled {
             moves.cancel(b);
@@ -815,10 +824,30 @@ mod tests {
         let stop = Request::Stop { channel: Some(Channel::L1) };
         b.handle(stop).await.unwrap();
         assert_eq!(b.next_code(Channel::L1), 3);
+        assert!(!b.snapshot().health.uncertain[0]);
         tokio::time::advance(STOP_BATCH).await;
         b.handle(stop).await.unwrap();
         assert_eq!(b.next_code(Channel::L1), 4);
+        assert!(b.snapshot().health.uncertain[0]);
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_group_stop_makes_only_resting_blinds_uncertain() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = blinds(&dir);
+        b.handle(target(0, Channel::L2)).await.unwrap();
+        tokio::time::advance(Duration::from_secs(3)).await;
+        b.handle(Request::Stop { channel: Some(Channel::All) }).await.unwrap();
+        assert_eq!(b.snapshot().blind(Blind::B2), Position::at(p(70)));
+        let restored = blinds(&dir);
+        assert_eq!(restored.snapshot().health.uncertain, [true, false, true, true]);
+        // The saved estimate is already open, but only a real trip restores trust.
+        restored.handle(target(100, Channel::L1)).await.unwrap();
+        assert!(restored.finish_moves(Duration::from_secs(15)).await);
+        assert_eq!(restored.next_code(Channel::L1), 2);
+        assert!(!restored.snapshot().health.uncertain[0]);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn ambiguous_delivery_cancels_stale_stops_and_survives_restart() {
         let dir = tempfile::tempdir().unwrap();
